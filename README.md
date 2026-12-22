@@ -1,0 +1,133 @@
+# OBSBOT Camera Console (`obsbot-camera-console`)
+
+[![CI](https://github.com/estelledc/obsbot-camera-console/actions/workflows/ci.yml/badge.svg)](https://github.com/estelledc/obsbot-camera-console/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776ab.svg)](pyproject.toml)
+[![Dependencies: Zero](https://img.shields.io/badge/Python%20Deps-Zero%20(stdlib%20only)-10b981.svg)](pyproject.toml)
+
+**English** | [简体中文](README_CN.md)
+
+A lightweight, **zero-Python-dependency** local Web Console and **agent-ready JSON CLI** for **OBSBOT USB PTZ cameras** (verified on **OBSBOT Tiny SE**, `3564:feff`) — **no OBSBOT Center software required**.
+
+Control every hardware capability directly over USB via `libusb-1.0` (standard UVC + OBSBOT Extension Unit 2 vendor protocol), and preview/capture/record video & microphone audio locally via `ffmpeg`.
+
+---
+
+## Highlights
+
+- **Zero Python Dependencies & Zero External CDNs**: Pure Python 3.9+ standard library (`ctypes` → `libusb-1.0`) + self-contained dark broadcast Web UI.
+- **Full Hardware Control Without Official Software**:
+  - **PTZ & Zoom**: Absolute/step pan (`-130°..+130°`), tilt (`-90°..+90°`), hardware gimbal reset, velocity joystick API, upside-down reverse, UVC zoom (`0..12`), and precise ISP digital zoom (`1.0x..4.0x`).
+  - **AI Tracking & Hardware Gestures**: Switch AI modes (`off`, `human`, `group`, `hand`), toggle target lock / gesture zoom / dynamic zoom / direction flip, and configure gesture zoom factor (`1.0x..4.0x`).
+  - **On-Board Hardware & Software Presets**: Save/recall all 3 on-board camera preset slots (`0..2`) plus unlimited named software presets.
+  - **Image, Lens & Face Optimization**: Hardware HDR, image mirror, Face AE, Face AF, auto/manual focus, auto/manual exposure, gain, backlight compensation, brightness, contrast, saturation, sharpness, hue, white balance, and power-line frequency.
+  - **Body & Audio Hardware**: One-click hardware sleep/wake, auto-sleep timer, status LED brightness (`0..3`), noise reduction, auto gain (AGC), mic-during-sleep, pickup distance, and firmware/serial readback.
+- **Low-Latency Shared Video Fan-Out & Lossless-Safe Recording**:
+  - Single shared `ffmpeg` (`-fps_mode passthrough`) MJPEG stream supporting up to **1080p 100fps** and **720p 120fps**, with 20s idle auto-stop.
+  - Instant JPEG snapshots from the active stream and power-loss-safe fragmented MP4 recording with built-in OBSBOT microphone and HTTP `Range` browser playback.
+- **Agent-Ready JSON CLI (`obsbotctl`)**: Structured JSON output on stdout and machine-readable self-discovery (`obsbotctl commands`) for scripts and AI agents.
+
+---
+
+## Prerequisites
+
+- **Python 3.9+** (standard library only, no `pip install` needed)
+- **`libusb`**: `brew install libusb`
+- **`ffmpeg`**: `brew install ffmpeg-full` (macOS 14+ requires FFmpeg 7.1+ to enumerate external UVC cameras via AVFoundation)
+- **macOS Camera Permission**: Grant camera access to your terminal / host app when prompted.
+
+---
+
+## Quick Start
+
+```bash
+git clone https://github.com/estelledc/obsbot-camera-console.git
+cd obsbot-camera-console
+
+# Launch the local web console (default http://127.0.0.1:8766)
+./start.sh
+
+# Background daemon management
+./start.sh --daemon --no-open
+./start.sh status
+./start.sh stop
+./start.sh restart --daemon --no-open
+./start.sh doctor
+./start.sh ctl status --pretty
+```
+
+### Keyboard Shortcuts (Web UI)
+
+- `Arrow Keys` / `WASD`: Step gimbal pan/tilt
+- `+` / `-`: Zoom in / out
+- `0`: Hardware center gimbal
+- `Space`: Capture JPEG snapshot
+
+---
+
+## Agent-Ready JSON CLI (`obsbotctl.py`)
+
+```bash
+# Self-discovery
+./obsbotctl.py --pretty commands
+
+# Status & full hardware readback (firmware, AI, HDR, gestures, audio, sleep)
+./obsbotctl.py --pretty status
+./obsbotctl.py --pretty vendor
+./obsbotctl.py --pretty devices
+./obsbotctl.py --pretty controls
+
+# PTZ & Zoom
+./obsbotctl.py --pretty ptz get
+./obsbotctl.py --pretty ptz move --pan 20 --tilt 0 --zoom 2
+./obsbotctl.py --pretty ptz step --dpan -15 --dtilt 5
+./obsbotctl.py --pretty ptz center --reset-zoom
+./obsbotctl.py --pretty zoom-factor 2.0
+
+# AI tracking, HDR, mirror, sleep, LED, gestures, audio
+./obsbotctl.py --pretty ai human          # off | human | group | hand
+./obsbotctl.py --pretty hdr on            # on | off
+./obsbotctl.py --pretty mirror on         # on | off
+./obsbotctl.py --pretty sleep on          # on (sleep) | off (wake)
+./obsbotctl.py --pretty light 2           # 0 (off) .. 3 (bright)
+./obsbotctl.py --pretty gesture --all on --factor 2.0
+./obsbotctl.py --pretty audio --nr on --agc on
+
+# On-board 3-slot hardware presets & software presets
+./obsbotctl.py --pretty hw-preset list
+./obsbotctl.py --pretty hw-preset save 0 --name Front
+./obsbotctl.py --pretty hw-preset goto 0
+./obsbotctl.py --pretty preset save desk --name "Desk View"
+./obsbotctl.py --pretty preset goto desk
+
+# Snapshot & MP4 recording
+./obsbotctl.py --pretty snap --label test
+./obsbotctl.py --pretty rec --duration 5 --label clip
+```
+
+---
+
+## Hardware Capabilities & Protocol
+
+See [CAPABILITIES.md](CAPABILITIES.md) for the verified UVC + Extension Unit 2 register map on **OBSBOT Tiny SE** (`3564:feff`).
+
+### Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `OBSBOT_LISTEN_HOST` | `127.0.0.1` | Local HTTP bind address (keep loopback for safety) |
+| `OBSBOT_PORT` | `8766` | Local HTTP listen port |
+| `OBSBOT_QUALITY` | `1080p30` | Default preview quality (`1080p100`, `1080p60`, `1080p30`, `720p120`, `720p60`, `720p30`, `480p30`) |
+| `OBSBOT_MJPEG_QUALITY` | `3` | `ffmpeg -q:v` JPEG quality (`1` best – `15` smallest) |
+| `OBSBOT_FFMPEG` | auto-detect | Explicit path to `ffmpeg` binary |
+| `OBSBOT_LIBUSB` | auto-detect | Explicit path to `libusb-1.0` shared library |
+
+---
+
+## Acknowledgments
+
+Vendor Extension Unit 2 framing and Tiny SE register mappings are informed by community USB protocol research including [kenvandine/obscura](https://github.com/kenvandine/obscura).
+
+## License
+
+[MIT](LICENSE)

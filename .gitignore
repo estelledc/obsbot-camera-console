@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.server.pid
+server.log
+config.local.json
+presets.local.json
+captures/*.jpg
+recordings/*.mp4
+*.egg-info/

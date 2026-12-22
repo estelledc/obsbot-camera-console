@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "obsbot-camera-console"
+version = "0.1.0"
+description = "Zero-dependency local web console and agent-ready JSON CLI for OBSBOT USB PTZ cameras (UVC + Extension Unit + ffmpeg)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [
+    { name = "Jason Xun" },
+]
+keywords = [
+    "obsbot",
+    "obsbot-tiny-se",
+    "uvc",
+    "ptz",
+    "webcam",
+    "libusb",
+    "ffmpeg",
+    "macos",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Video :: Capture",
+    "Topic :: System :: Hardware",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/estelledc/obsbot-camera-console"
+Repository = "https://github.com/estelledc/obsbot-camera-console"
+Issues = "https://github.com/estelledc/obsbot-camera-console/issues"
+Changelog = "https://github.com/estelledc/obsbot-camera-console/blob/main/CHANGELOG.md"
+
+[project.scripts]
+obsbot-camera-console = "obsbot_console.http_api:main"
+obsbotctl = "obsbot_console.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["obsbot_console*"]
