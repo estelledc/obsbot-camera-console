@@ -68,6 +68,22 @@ class TestUnit(unittest.TestCase):
         self.assertIn("snap", cmds)
         self.assertIn("rec", cmds)
 
+    def test_media_lock_is_reentrant_and_worker_status_shape(self) -> None:
+        from obsbot_console.media import MediaManager
+        from obsbot_console.worker import StreamMjpegWorker
+
+        cfg = ConsoleConfig()
+        worker = StreamMjpegWorker(cfg)
+        st = worker.status()
+        self.assertIn("restarting", st)
+        self.assertFalse(st["running"])
+
+        media = MediaManager(cfg, worker)
+        # Re-entering _lock must not deadlock (regression for start_recording -> recording_status)
+        with media._lock:
+            rst = media.recording_status()
+            self.assertFalse(rst["recording"])
+
 
 if __name__ == "__main__":
     unittest.main()

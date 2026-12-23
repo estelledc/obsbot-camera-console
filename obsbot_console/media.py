@@ -25,12 +25,13 @@ class MediaManager:
         self.recordings_dir = Path(cfg.recordings_dir)
         self.captures_dir.mkdir(parents=True, exist_ok=True)
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._rec_proc: subprocess.Popen[bytes] | None = None
         self._rec_path: Path | None = None
         self._rec_start_ts: float = 0.0
         self._rec_with_audio: bool = True
         self._rec_error: str | None = None
+        self._rec_stderr_tail: list[str] = []
 
     def capture_jpeg_bytes(self) -> bytes:
         # Fast path: grab latest frame from running preview stream
@@ -93,13 +94,9 @@ class MediaManager:
         with self._lock:
             active = self._rec_proc is not None and self._rec_proc.poll() is None
             if self._rec_proc is not None and not active:
-                if self._rec_proc.stderr:
-                    try:
-                        err = self._rec_proc.stderr.read().decode("utf-8", errors="replace").strip()
-                        if err and self._rec_proc.returncode not in (0, 255, -2, -15):
-                            self._rec_error = err[-400:]
-                    except Exception:
-                        pass
+                if self._rec_proc.returncode not in (0, 255, -2, -15) and self._rec_stderr_tail:
+                    self._rec_error = " | ".join(self._rec_stderr_tail[-3:])[-400:]
+                self._close_proc_pipes(self._rec_proc)
                 self._rec_proc = None
             size = self._rec_path.stat().st_size if (self._rec_path and self._rec_path.exists()) else 0
             return {
@@ -110,6 +107,15 @@ class MediaManager:
                 "with_audio": self._rec_with_audio if active else None,
                 "last_error": self._rec_error,
             }
+
+    @staticmethod
+    def _close_proc_pipes(proc: subprocess.Popen[bytes]) -> None:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
     def start_recording(self, with_audio: bool = True, label: str = "rec") -> dict[str, Any]:
         with self._lock:
@@ -153,15 +159,33 @@ class MediaManager:
                 str(out_path),
             ]
             self._rec_error = None
-            self._rec_proc = subprocess.Popen(
+            self._rec_stderr_tail = []
+            proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+            self._rec_proc = proc
             self._rec_path = out_path
             self._rec_start_ts = time.time()
             self._rec_with_audio = aidx is not None
+
+            # Drain ffmpeg stderr in background so long recordings never block on full pipe
+            tail = self._rec_stderr_tail
+            def _drain_rec_stderr() -> None:
+                if not proc.stderr:
+                    return
+                try:
+                    for raw_line in proc.stderr:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if line:
+                            tail.append(line)
+                            if len(tail) > 10:
+                                tail.pop(0)
+                except Exception:
+                    pass
+            threading.Thread(target=_drain_rec_stderr, name="obsbot-rec-stderr", daemon=True).start()
         return self.recording_status()
 
     def stop_recording(self) -> dict[str, Any]:
@@ -180,7 +204,13 @@ class MediaManager:
                     proc.terminate()
                     proc.wait(timeout=2.0)
                 except Exception:
-                    proc.kill()
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+        if proc:
+            self._close_proc_pipes(proc)
         size = path.stat().st_size if (path and path.exists()) else 0
         return {
             "recording": False,

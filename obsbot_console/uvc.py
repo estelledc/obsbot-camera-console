@@ -137,8 +137,9 @@ class OBSBOTUVCController:
             if self._lib and self._handle:
                 self._lib.libusb_close(self._handle)
                 self._handle = None
+            self._ranges_cache.clear()
 
-    def _xfer(self, req_type: int, req: int, wval: int, widx: int, buf: Any, length: int, timeout_ms: int = 1000) -> int:
+    def _xfer(self, req_type: int, req: int, wval: int, widx: int, buf: Any, length: int, timeout_ms: int = 800) -> int:
         with self._lock:
             lib = self._ensure_lib()
             h = self._ensure_handle()

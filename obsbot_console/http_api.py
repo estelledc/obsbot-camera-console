@@ -137,7 +137,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             while True:
                 next_seq, frame = self.st.worker.wait_next_frame(seq, timeout=5.0)
                 if not frame or next_seq <= seq:
-                    if not self.st.worker.status()["running"]:
+                    st = self.st.worker.status()
+                    if not st["running"] and not st.get("restarting"):
                         break
                     continue
                 seq = next_seq

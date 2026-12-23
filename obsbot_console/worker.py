@@ -66,6 +66,8 @@ class StreamMjpegWorker:
         self._fps_est: float = 0.0
         self._last_error: str | None = None
         self._running = False
+        self._restarting = False
+        self._backoff_sec = 0.8
         self._video_idx: int | None = None
 
     def status(self) -> dict[str, Any]:
@@ -73,6 +75,7 @@ class StreamMjpegWorker:
             spec = self.cfg.quality_spec()
             return {
                 "running": self._running,
+                "restarting": self._restarting,
                 "subscribers": self._subscribers,
                 "quality": self.cfg.quality,
                 "resolution": f"{spec['width']}x{spec['height']}",
@@ -222,8 +225,12 @@ class StreamMjpegWorker:
                     if stalled or idle:
                         try:
                             proc.terminate()
+                            proc.wait(timeout=1.5)
                         except Exception:
-                            pass
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
                         break
             threading.Thread(target=_watchdog, name="obsbot-stream-watchdog", daemon=True).start()
 
@@ -263,6 +270,7 @@ class StreamMjpegWorker:
                         self._frame = frame
                         self._frame_seq += 1
                         self._frame_ts = now
+                        self._backoff_sec = 0.8
                         if dt >= 1.0:
                             self._fps_est = win_frames / dt
                             win_start = now
@@ -276,20 +284,32 @@ class StreamMjpegWorker:
                 proc = self._proc
                 self._proc = None
                 self._running = False
-                self._cond.notify_all()
-            if proc and proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-            # Auto-restart if stalled/dropped while browser clients are still watching
-            if not self._stop_event.is_set():
-                with self._lock:
-                    should_restart = self._subscribers > 0
+                should_restart = (not self._stop_event.is_set()) and self._subscribers > 0
+                self._restarting = should_restart
+                delay = self._backoff_sec
                 if should_restart:
-                    time.sleep(0.8)
+                    self._backoff_sec = min(5.0, self._backoff_sec * 1.6)
+                self._cond.notify_all()
+            if proc:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
+            if should_restart:
+                time.sleep(delay)
+                with self._lock:
+                    self._restarting = False
+                if not self._stop_event.is_set():
                     self.start()

@@ -341,13 +341,20 @@ function toast(msg) {
 }
 
 async function api(url, opts = {}) {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
-    ...opts,
-  });
-  const data = await res.json();
-  if (!data.ok) throw new Error(data.error || "Request failed");
-  return data;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      signal: ctrl.signal,
+      ...opts,
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || "Request failed");
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Tabs
@@ -371,18 +378,28 @@ document.querySelectorAll(".step-btn").forEach(btn => {
   };
 });
 
+let reconnectTimer = null;
 function setStreamUI(on) {
   streamOn = on;
+  clearTimeout(reconnectTimer);
   const img = $("previewImg");
   const ph = $("placeholder");
   const btn = $("btnStream");
   if (on) {
+    img.onerror = () => {
+      if (!streamOn) return;
+      clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(() => {
+        if (streamOn) img.src = "/stream.mjpg?t=" + Date.now();
+      }, 1500);
+    };
     img.src = "/stream.mjpg?t=" + Date.now();
     img.style.display = "block";
     ph.style.display = "none";
     btn.textContent = "停止预览";
     btn.classList.remove("primary");
   } else {
+    img.onerror = null;
     img.src = "";
     img.style.display = "none";
     ph.style.display = "block";
@@ -439,12 +456,18 @@ $("btnRec").onclick = async () => {
 function updatePtzUI(ptz) {
   if (!ptz) return;
   $("hudPtz").textContent = `PAN ${ptz.pan_deg}° | TILT ${ptz.tilt_deg}° | ZOOM ${ptz.zoom}`;
-  $("slPan").value = Math.round(ptz.pan_deg);
-  $("valPan").textContent = Math.round(ptz.pan_deg) + "°";
-  $("slTilt").value = Math.round(ptz.tilt_deg);
-  $("valTilt").textContent = Math.round(ptz.tilt_deg) + "°";
-  $("slZoom").value = ptz.zoom;
-  $("valZoom").textContent = ptz.zoom;
+  if (document.activeElement !== $("slPan")) {
+    $("slPan").value = Math.round(ptz.pan_deg);
+    $("valPan").textContent = Math.round(ptz.pan_deg) + "°";
+  }
+  if (document.activeElement !== $("slTilt")) {
+    $("slTilt").value = Math.round(ptz.tilt_deg);
+    $("valTilt").textContent = Math.round(ptz.tilt_deg) + "°";
+  }
+  if (document.activeElement !== $("slZoom")) {
+    $("slZoom").value = ptz.zoom;
+    $("valZoom").textContent = ptz.zoom;
+  }
   $("sleepHint").textContent = (!streamOn && ptz.sleeping_hint) ? "提示：当前处于低头休眠位，开启预览后云台可操控" : "";
 }
 
@@ -488,8 +511,9 @@ $("slZoomF").onchange = async () => {
 
 let isAsleep = false;
 $("btnSleep").onclick = async () => {
-  await setVendor({ sleep: !isAsleep });
-  toast(isAsleep ? "已发送唤醒指令" : "已进入硬件休眠");
+  const targetSleep = !isAsleep;
+  await setVendor({ sleep: targetSleep });
+  toast(targetSleep ? "已进入硬件休眠" : "已发送唤醒指令");
 };
 
 async function setVendor(payload) {
@@ -693,22 +717,38 @@ async function refreshMedia() {
   `).join("") || '<div style="color:var(--muted);font-size:12px">暂无照片</div>';
 }
 
+let polling = false;
+let lastStallReload = 0;
 async function pollStatus() {
+  if (polling) return;
+  polling = true;
   try {
     const d = await api("/api/status");
     $("usbDot").className = "dot " + (d.device.connected ? "ok" : "err");
     $("modelName").textContent = d.device.connected ? `${d.device.model} (${d.device.vid}:${d.device.pid})` : "未连接";
-    $("streamBadge").textContent = d.stream.running ? `${d.stream.resolution} · ${d.stream.fps_actual} fps` : "流未启动";
+    $("streamBadge").textContent = d.stream.running ? `${d.stream.resolution} · ${d.stream.fps_actual} fps` : (d.stream.restarting ? "流重连中..." : "流未启动");
     $("hudFps").textContent = d.stream.running ? `FPS ${d.stream.fps_actual}` : "FPS --";
     $("qualitySelect").value = d.config.quality;
     updatePtzUI(d.device.ptz);
+
+    // Auto-reconnect browser MJPEG tag if stream stalled >10s or dropped while preview is enabled
+    if (streamOn && ((d.stream.frame_age_sec !== null && d.stream.frame_age_sec > 10) || (!d.stream.running && !d.stream.restarting))) {
+      const now = Date.now();
+      if (now - lastStallReload > 6000) {
+        lastStallReload = now;
+        $("previewImg").src = "/stream.mjpg?t=" + now;
+      }
+    }
 
     recording = Boolean(d.recording.recording);
     $("recBadge").style.display = recording ? "inline-flex" : "none";
     $("recTimer").textContent = `REC ${d.recording.duration_sec}s`;
     $("btnRec").textContent = recording ? "停止录像" : "开始录像";
     $("btnRec").className = recording ? "danger" : "";
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    polling = false;
+  }
 }
 
 window.addEventListener("keydown", (e) => {
