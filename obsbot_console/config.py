@@ -66,10 +66,16 @@ def _ffmpeg_lists_external(ffmpeg_bin: str) -> bool:
         return False
 
 
+_FFMPEG_CACHE: str | None = None
+
+
 def find_ffmpeg() -> str:
+    global _FFMPEG_CACHE
     env_path = os.environ.get("OBSBOT_FFMPEG")
     if env_path and Path(env_path).exists():
         return env_path
+    if _FFMPEG_CACHE and Path(_FFMPEG_CACHE).exists():
+        return _FFMPEG_CACHE
     candidates = [
         "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
         "/opt/homebrew/bin/ffmpeg",
@@ -81,8 +87,10 @@ def find_ffmpeg() -> str:
     existing = [p for p in candidates if Path(p).exists()]
     for p in existing:
         if _ffmpeg_lists_external(p):
+            _FFMPEG_CACHE = p
             return p
-    return existing[0] if existing else "ffmpeg"
+    _FFMPEG_CACHE = existing[0] if existing else "ffmpeg"
+    return _FFMPEG_CACHE
 
 
 @dataclass

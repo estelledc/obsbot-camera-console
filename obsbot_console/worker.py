@@ -188,6 +188,44 @@ class StreamMjpegWorker:
             )
             with self._lock:
                 self._proc = proc
+                self._frame_ts = time.time()
+
+            # Drain stderr in background so ffmpeg can never deadlock on a full pipe buffer
+            stderr_tail: list[str] = []
+            def _drain_stderr() -> None:
+                if not proc.stderr:
+                    return
+                for raw_line in proc.stderr:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if line:
+                        stderr_tail.append(line)
+                        if len(stderr_tail) > 10:
+                            stderr_tail.pop(0)
+            threading.Thread(target=_drain_stderr, name="obsbot-ffmpeg-stderr", daemon=True).start()
+
+            # Stall watchdog: terminate stalled ffmpeg if no new frame for 8s while subscribed
+            def _watchdog() -> None:
+                while not self._stop_event.is_set() and proc.poll() is None:
+                    time.sleep(1.5)
+                    with self._lock:
+                        stalled = (
+                            self._proc is proc
+                            and self._subscribers > 0
+                            and self._frame_ts > 0
+                            and (time.time() - self._frame_ts) > 8.0
+                        )
+                        idle = (
+                            self._proc is proc
+                            and self._subscribers == 0
+                            and (time.time() - self._last_client_ts) > self.cfg.idle_stop_sec
+                        )
+                    if stalled or idle:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        break
+            threading.Thread(target=_watchdog, name="obsbot-stream-watchdog", daemon=True).start()
 
             buf = bytearray()
             win_start = time.time()
@@ -199,13 +237,8 @@ class StreamMjpegWorker:
                     break
                 chunk = proc.stdout.read(65536)
                 if not chunk:
-                    err = ""
-                    if proc.stderr:
-                        try:
-                            err = proc.stderr.read().decode("utf-8", errors="replace").strip()
-                        except Exception:
-                            pass
                     if not self._stop_event.is_set():
+                        err = " | ".join(stderr_tail[-3:])
                         with self._lock:
                             self._last_error = err or f"ffmpeg exited with code {proc.poll()}"
                     break
@@ -253,3 +286,10 @@ class StreamMjpegWorker:
                         proc.kill()
                     except Exception:
                         pass
+            # Auto-restart if stalled/dropped while browser clients are still watching
+            if not self._stop_event.is_set():
+                with self._lock:
+                    should_restart = self._subscribers > 0
+                if should_restart:
+                    time.sleep(0.8)
+                    self.start()
