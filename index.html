@@ -730,6 +730,14 @@ async function pollStatus() {
     $("hudFps").textContent = d.stream.running ? `FPS ${d.stream.fps_actual}` : "FPS --";
     $("qualitySelect").value = d.config.quality;
     updatePtzUI(d.device.ptz);
+    if (d.device.sleeping !== null && d.device.sleeping !== undefined) {
+      isAsleep = Boolean(d.device.sleeping);
+      $("btnSleep").textContent = isAsleep ? "唤醒" : "休眠";
+      $("btnSleep").className = isAsleep ? "primary" : "";
+      if (isAsleep) {
+        $("sleepHint").textContent = "摄像头当前处于硬件休眠态（点顶部「唤醒」或任意云台按键即可自动唤醒）";
+      }
+    }
 
     // Auto-reconnect browser MJPEG tag if stream stalled >10s or dropped while preview is enabled
     if (streamOn && ((d.stream.frame_age_sec !== null && d.stream.frame_age_sec > 10) || (!d.stream.running && !d.stream.restarting))) {

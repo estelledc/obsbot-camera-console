@@ -179,6 +179,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
             if path == "/api/status":
                 info = self.st.uvc.probe_device_info()
+                info["sleeping"] = self.st.xu.is_sleeping() if info.get("connected") else None
                 self._send_json({
                     "ok": True,
                     "device": info,
@@ -270,6 +271,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             body = self._read_json()
 
             if path == "/api/ptz/move":
+                self.st.xu.ensure_awake()
                 ptz = self.st.uvc.set_ptz(
                     pan_deg=body.get("pan_deg"),
                     tilt_deg=body.get("tilt_deg"),
@@ -279,6 +281,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/ptz/step":
+                self.st.xu.ensure_awake()
                 ptz = self.st.uvc.step_ptz(
                     dpan_deg=float(body.get("dpan_deg") or 0.0),
                     dtilt_deg=float(body.get("dtilt_deg") or 0.0),
@@ -288,6 +291,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/ptz/center":
+                self.st.xu.ensure_awake()
                 reset_zoom = bool(body.get("reset_zoom", False))
                 try:
                     self.st.xu.gimbal_reset()
@@ -359,6 +363,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/hw-presets/recall":
+                self.st.xu.ensure_awake()
                 res = self.st.xu.recall_hw_preset(int(body["slot"]))
                 self._send_json({"ok": True, "recalled": res})
                 return
@@ -406,6 +411,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": False, "error": f"Preset '{pid}' not found"}, 404)
                     return
                 p = presets[pid]
+                self.st.xu.ensure_awake()
                 ptz = self.st.uvc.set_ptz(pan_deg=p["pan_deg"], tilt_deg=p["tilt_deg"], zoom=p["zoom"])
                 self._send_json({"ok": True, "preset": p, "ptz": ptz})
                 return

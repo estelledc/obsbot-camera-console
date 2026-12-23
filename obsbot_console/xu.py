@@ -158,6 +158,22 @@ class OBSBOTVendorController:
             return round(struct.unpack("<f", res[1][:4])[0], 2)
         return None
 
+    def is_sleeping(self) -> bool | None:
+        with self._lock:
+            try:
+                raw = self._xu_get(SEL_STATUS)
+                return bool(raw[2]) if len(raw) >= 3 else None
+            except UVCError:
+                return None
+
+    def ensure_awake(self) -> bool:
+        """Wake camera if currently in hardware sleep. Returns True if wake was sent."""
+        if self.is_sleeping():
+            self.set_sleep(False)
+            time.sleep(0.35)
+            return True
+        return False
+
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             raw = self._xu_get(SEL_STATUS)
