@@ -217,7 +217,7 @@ class MediaManager:
                     "-i", "pipe:0",
                 ]
                 if adev is not None:
-                    cmd += ["-f", "avfoundation", "-i", f":{adev['index']}"]
+                    cmd += ["-f", "avfoundation", "-i", f":{adev['index']}", "-map", "0:v:0", "-map", "1:a:0", "-shortest"]
                 cmd += [
                     "-c:v", "libx264",
                     "-preset", "veryfast",

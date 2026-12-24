@@ -40,6 +40,8 @@ guard let device = AVCaptureDevice(uniqueID: uniqueID) else {
 
 // Ignore SIGPIPE so clean exit happens on broken pipe
 signal(SIGPIPE, SIG_IGN)
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
 
 final class FrameDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let ciContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -76,6 +78,9 @@ final class FrameDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
 let session = AVCaptureSession()
 session.beginConfiguration()
+if session.canSetSessionPreset(.inputPriority) {
+    session.sessionPreset = .inputPriority
+}
 
 do {
     let input = try AVCaptureDeviceInput(device: device)
@@ -145,5 +150,17 @@ guard session.canAddOutput(output) else {
 session.addOutput(output)
 session.commitConfiguration()
 session.startRunning()
+
+let sigQueue = DispatchQueue(label: "obsbot.capture.signals")
+let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
+let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+let handleExit: () -> Void = {
+    session.stopRunning()
+    exit(0)
+}
+termSrc.setEventHandler(handler: handleExit)
+intSrc.setEventHandler(handler: handleExit)
+termSrc.resume()
+intSrc.resume()
 
 dispatchMain()
