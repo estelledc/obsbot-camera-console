@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import mimetypes
 import os
 import re
 import signal
 import sys
+import threading
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,8 +18,10 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
+    DEFAULT_CONFIG_PATH,
     PROJECT_ROOT,
     QUALITY_PRESETS,
+    CameraSlotConfig,
     ConsoleConfig,
     load_config,
     load_presets,
@@ -24,23 +29,276 @@ from .config import (
     save_presets,
 )
 from .media import MediaManager
-from .uvc import OBSBOTUVCController, UVCError
-from .worker import StreamMjpegWorker, list_avfoundation_devices
+from .platform_media import detect_capture_backend, list_capture_devices, open_folder_in_file_manager
+from .uvc import OBSBOTUVCController, UVCError, enumerate_obsbot_usb_devices
+from .worker import StreamMjpegWorker
 from .xu import OBSBOTVendorController
 
 
-class ConsoleState:
-    def __init__(self, cfg: ConsoleConfig):
+def discover_camera_slots(cfg: ConsoleConfig) -> list[CameraSlotConfig]:
+    """Merge saved camera slots with live capture and USB devices (shared by HTTP API and CLI)."""
+    try:
+        cap_devs = list_capture_devices(cfg.resolved_ffmpeg())
+    except Exception:
+        cap_devs = {"backend": detect_capture_backend(), "video": [], "audio": []}
+    try:
+        usb_devs = enumerate_obsbot_usb_devices(cfg.resolved_libusb(), cfg.vid)
+    except Exception:
+        usb_devs = []
+
+    obsbot_videos = [d for d in cap_devs.get("video", []) if "obsbot" in d["name"].lower()]
+    obsbot_audios = [d for d in cap_devs.get("audio", []) if "obsbot" in d["name"].lower()]
+    valid_video_by_idx = {d["index"]: d for d in cap_devs.get("video", [])}
+    valid_video_by_id = {str(d.get("device_id") or ""): d for d in cap_devs.get("video", []) if d.get("device_id")}
+    valid_video_indices = set(valid_video_by_idx.keys())
+    valid_audio_indices = {d["index"] for d in cap_devs.get("audio", [])}
+    valid_usb_pairs = {(d["usb_bus"], d["usb_address"]) for d in usb_devs}
+    usb_by_bus = {d["usb_bus"]: d for d in usb_devs}
+
+    count = max(len(obsbot_videos), len(usb_devs), len(cfg.cameras), 1)
+    used_usb: set[tuple[int, int]] = set()
+    used_vidx: set[int] = set()
+    used_aidx: set[int] = set()
+
+    slots: list[CameraSlotConfig] = []
+    for i in range(count):
+        if i < len(cfg.cameras):
+            slot = cfg.cameras[i]
+            if not slot.id:
+                slot.id = f"cam{i + 1}"
+            if not slot.label:
+                slot.label = f"CAM {i + 1}"
+        else:
+            slot = CameraSlotConfig(
+                id=f"cam{i + 1}",
+                label=f"CAM {i + 1}",
+                vid=cfg.vid,
+                pid=cfg.pid,
+                video_device_name=cfg.video_device_name,
+                audio_device_name=cfg.audio_device_name,
+                quality="720p30" if count > 1 else cfg.quality,
+                mjpeg_quality=4 if count > 1 else cfg.mjpeg_quality,
+            )
+
+        # Prefer stable hardware device_id (macOS uniqueID / Linux /dev/videoN) over shifting index
+        cur_vdev = None
+        if slot.video_device_id and slot.video_device_id in valid_video_by_id:
+            cand_vdev = valid_video_by_id[slot.video_device_id]
+            if cand_vdev["index"] not in used_vidx:
+                cur_vdev = cand_vdev
+                slot.video_index = cand_vdev["index"]
+        if cur_vdev is None and slot.video_index is not None:
+            cur_vdev = valid_video_by_idx.get(slot.video_index)
+        cur_vname = cur_vdev["name"] if cur_vdev else ""
+        stale_screen = ("capture screen" in cur_vname.lower()) and any(vd["index"] not in used_vidx for vd in obsbot_videos)
+        if slot.video_index not in valid_video_indices or slot.video_index in used_vidx or stale_screen:
+            slot.video_index = None
+            slot.video_device_id = ""
+            cur_vdev = None
+            for vd in obsbot_videos:
+                if vd["index"] not in used_vidx:
+                    slot.video_index = vd["index"]
+                    slot.video_device_name = vd["name"]
+                    slot.video_device_id = str(vd.get("device_id") or "")
+                    cur_vdev = vd
+                    break
+        elif cur_vdev is not None:
+            slot.video_device_id = str(cur_vdev.get("device_id") or "")
+        if slot.video_index is not None:
+            used_vidx.add(slot.video_index)
+
+        if slot.audio_index != -1 and (
+            slot.audio_index not in valid_audio_indices or slot.audio_index in used_aidx
+        ):
+            slot.audio_index = None
+            for ad in obsbot_audios:
+                if ad["index"] not in used_aidx:
+                    slot.audio_index = ad["index"]
+                    slot.audio_device_name = ad["name"]
+                    break
+        if slot.audio_index is not None and slot.audio_index >= 0:
+            used_aidx.add(slot.audio_index)
+
+        # Prefer hardware-verified USB bus from the matched video device (prevents video/control mismatch)
+        hw_bus = cur_vdev.get("usb_bus") if cur_vdev else None
+        if hw_bus is not None and hw_bus in usb_by_bus:
+            ud = usb_by_bus[hw_bus]
+            cand = (ud["usb_bus"], ud["usb_address"])
+            if cand not in used_usb:
+                slot.usb_bus = ud["usb_bus"]
+                slot.usb_address = ud["usb_address"]
+                slot.pid = ud["pid"]
+
+        pair = (slot.usb_bus, slot.usb_address)
+        if (
+            slot.usb_bus is None
+            or slot.usb_address is None
+            or pair not in valid_usb_pairs
+            or pair in used_usb
+        ):
+            slot.usb_bus = None
+            slot.usb_address = None
+            for ud in usb_devs:
+                cand = (ud["usb_bus"], ud["usb_address"])
+                if cand not in used_usb:
+                    slot.usb_bus = ud["usb_bus"]
+                    slot.usb_address = ud["usb_address"]
+                    slot.pid = ud["pid"]
+                    break
+        if slot.usb_bus is not None and slot.usb_address is not None:
+            used_usb.add((slot.usb_bus, slot.usb_address))
+
+        slots.append(slot)
+    return slots
+
+
+class CameraUnit:
+    """Encapsulates all controllers and stream/recording workers for one camera."""
+
+    def __init__(self, cfg: ConsoleConfig, slot: CameraSlotConfig, occurrence: int = 0):
         self.cfg = cfg
-        self.uvc = OBSBOTUVCController(vid=cfg.vid, pid=cfg.pid, libusb_path=cfg.resolved_libusb())
+        self.slot = slot
+        self.occurrence = occurrence
+        self.uvc = OBSBOTUVCController(
+            vid=slot.vid,
+            pid=slot.pid,
+            libusb_path=cfg.resolved_libusb(),
+            usb_bus=slot.usb_bus,
+            usb_address=slot.usb_address,
+        )
         self.xu = OBSBOTVendorController(self.uvc)
-        self.worker = StreamMjpegWorker(cfg)
-        self.media = MediaManager(cfg, self.worker)
+        self.worker = StreamMjpegWorker(cfg, slot=slot, occurrence=occurrence)
+        self.media = MediaManager(cfg, self.worker, slot=slot, occurrence=occurrence)
+        self._identify_lock = threading.Lock()
+
+    def identify_blink(self) -> dict[str, Any]:
+        if not self._identify_lock.acquire(blocking=False):
+            return {"camera_id": self.slot.id, "busy": True}
+        try:
+            cur_status = self.xu.get_status()
+            orig_light = int(cur_status.get("status_light", 3))
+            restore = orig_light if orig_light > 0 else 3
+            for lv in (0, 3, 0, 3):
+                self.xu.set_status_light(lv)
+                time.sleep(0.18)
+            self.xu.set_status_light(restore)
+            return {"camera_id": self.slot.id, "restored_light": restore, "busy": False}
+        finally:
+            self._identify_lock.release()
+
+    def status_dict(self) -> dict[str, Any]:
+        info = self.uvc.probe_device_info()
+        info["sleeping"] = self.xu.is_sleeping() if info.get("connected") else None
+        if info.get("connected") and not self.slot.usb_serial:
+            try:
+                sn = self.xu.get_system_info().get("serial") or ""
+                if sn:
+                    self.slot.usb_serial = sn
+            except Exception:
+                pass
+        info["serial"] = self.slot.usb_serial or None
+        return {
+            "id": self.slot.id,
+            "label": self.slot.label,
+            "slot": self.slot.to_dict(),
+            "device": info,
+            "stream": self.worker.status(),
+            "recording": self.media.recording_status(),
+        }
 
     def shutdown(self) -> None:
         self.media.stop_recording()
         self.worker.stop()
         self.uvc.close()
+
+
+class ConsoleState:
+    def __init__(self, cfg: ConsoleConfig):
+        self.cfg = cfg
+        self.camera_order: list[str] = []
+        self.cameras: dict[str, CameraUnit] = {}
+        self.shutting_down = False
+        self._shutdown_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._init_cameras()
+
+    def _init_cameras(self) -> None:
+        prev_pairs = [(s.id, s.video_index, s.usb_bus, s.usb_address) for s in self.cfg.cameras]
+        slots = discover_camera_slots(self.cfg)
+        self.camera_order = [s.id for s in slots]
+        self.cameras = {s.id: CameraUnit(self.cfg, s, occurrence=idx) for idx, s in enumerate(slots)}
+        self.cfg.cameras = slots
+        new_pairs = [(s.id, s.video_index, s.usb_bus, s.usb_address) for s in slots]
+        if DEFAULT_CONFIG_PATH.exists() and prev_pairs and prev_pairs != new_pairs:
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+
+    def sync_usb_from_hardware(self) -> list[dict[str, Any]]:
+        devs = list_capture_devices(self.cfg.resolved_ffmpeg())
+        usb_devs = enumerate_obsbot_usb_devices(self.cfg.resolved_libusb(), self.cfg.vid)
+        v_by_idx = {d["index"]: d for d in devs.get("video", [])}
+        usb_by_bus = {u["usb_bus"]: u for u in usb_devs}
+        for cam in self.ordered_cameras():
+            vdev = v_by_idx.get(cam.slot.video_index) if cam.slot.video_index is not None else None
+            hw_bus = vdev.get("usb_bus") if vdev else None
+            if hw_bus is not None and hw_bus in usb_by_bus:
+                ud = usb_by_bus[hw_bus]
+                if cam.slot.usb_bus != ud["usb_bus"] or cam.slot.usb_address != ud["usb_address"]:
+                    cam.slot.usb_bus = ud["usb_bus"]
+                    cam.slot.usb_address = ud["usb_address"]
+                    cam.slot.usb_serial = ""
+                    cam.uvc.rebind_usb(ud["usb_bus"], ud["usb_address"])
+                    cam.xu._sys_cache = None
+        save_config(self.cfg)
+        return [c.status_dict() for c in self.ordered_cameras()]
+
+    def get_camera(self, cam_id: str | None = None) -> CameraUnit:
+        if cam_id:
+            if cam_id not in self.cameras:
+                raise ValueError(f"Unknown camera id: {cam_id}")
+            return self.cameras[cam_id]
+        return self.cameras[self.camera_order[0]]
+
+    def ordered_cameras(self) -> list[CameraUnit]:
+        return [self.cameras[cid] for cid in self.camera_order if cid in self.cameras]
+
+    def swap_usb_bindings(self) -> list[dict[str, Any]]:
+        cams = self.ordered_cameras()
+        if len(cams) < 2:
+            raise ValueError("Need at least 2 cameras to swap USB bindings")
+        a, b = cams[0], cams[1]
+        a_bus, a_addr = a.slot.usb_bus, a.slot.usb_address
+        b_bus, b_addr = b.slot.usb_bus, b.slot.usb_address
+        a.slot.usb_bus, a.slot.usb_address = b_bus, b_addr
+        b.slot.usb_bus, b.slot.usb_address = a_bus, a_addr
+        a.uvc.rebind_usb(a.slot.usb_bus, a.slot.usb_address)
+        b.uvc.rebind_usb(b.slot.usb_bus, b.slot.usb_address)
+        a.xu._sys_cache = None
+        b.xu._sys_cache = None
+        save_config(self.cfg)
+        return [c.status_dict() for c in cams]
+
+    def swap_camera_order(self) -> list[str]:
+        if len(self.camera_order) < 2:
+            raise ValueError("Need at least 2 cameras to swap order")
+        self.camera_order[0], self.camera_order[1] = self.camera_order[1], self.camera_order[0]
+        self.cfg.cameras = [self.cameras[cid].slot for cid in self.camera_order]
+        save_config(self.cfg)
+        return list(self.camera_order)
+
+    def shutdown(self) -> None:
+        with self._shutdown_lock:
+            if self.shutting_down:
+                return
+            self.shutting_down = True
+        cams = self.ordered_cameras()
+        threads = [threading.Thread(target=c.shutdown, name=f"obsbot-shutdown-{c.slot.id}") for c in cams]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=6.0)
 
 
 class ConsoleHTTPServer(ThreadingHTTPServer):
@@ -56,11 +314,24 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     server: ConsoleHTTPServer
 
     def log_message(self, format: str, *args: Any) -> None:
-        sys.stderr.write(f"[http] {self.address_string()} - {format % args}\n")
+        msg = format % args
+        if '"GET /api/status HTTP/' in msg and '" 200 ' in msg:
+            return
+        sys.stderr.write(f"[http] {self.address_string()} - {msg}\n")
 
     @property
     def st(self) -> ConsoleState:
         return self.server.state
+
+    def _resolve_cam(self, query: dict[str, list[str]], body: dict[str, Any] | None = None) -> CameraUnit:
+        cam_id: str | None = None
+        if body:
+            cam_id = body.get("cam") or body.get("camera_id")
+        if not cam_id:
+            vals = query.get("cam") or query.get("camera_id")
+            if vals:
+                cam_id = vals[0]
+        return self.st.get_camera(str(cam_id) if cam_id else None)
 
     def _send_json(self, data: Any, status: int = 200) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -125,8 +396,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     break
                 remaining -= len(chunk)
 
-    def _serve_mjpeg(self) -> None:
-        self.st.worker.subscribe()
+    def _serve_mjpeg(self, cam: CameraUnit) -> None:
+        cam.worker.subscribe()
         try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -134,10 +405,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self.send_header("Pragma", "no-cache")
             self.end_headers()
             seq = 0
-            while True:
-                next_seq, frame = self.st.worker.wait_next_frame(seq, timeout=5.0)
+            while not self.st.shutting_down:
+                next_seq, frame = cam.worker.wait_next_frame(seq, timeout=5.0)
+                if self.st.shutting_down:
+                    break
                 if not frame or next_seq <= seq:
-                    st = self.st.worker.status()
+                    st = cam.worker.status()
                     if not st["running"] and not st.get("restarting"):
                         break
                     continue
@@ -155,11 +428,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     break
         finally:
-            self.st.worker.unsubscribe()
+            cam.worker.unsubscribe()
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
 
         try:
             if path in ("/", "/index.html"):
@@ -173,22 +447,34 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self.wfile.write(raw)
                 return
 
+            if path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
+
             if path == "/stream.mjpg":
-                self._serve_mjpeg()
+                self._serve_mjpeg(self._resolve_cam(query))
+                return
+
+            m_stream = re.fullmatch(r"/stream/([A-Za-z0-9_-]+)\.mjpg", path)
+            if m_stream:
+                self._serve_mjpeg(self.st.get_camera(m_stream.group(1)))
                 return
 
             if path == "/api/status":
-                info = self.st.uvc.probe_device_info()
-                info["sleeping"] = self.st.xu.is_sleeping() if info.get("connected") else None
+                cams_status = [c.status_dict() for c in self.st.ordered_cameras()]
+                primary = cams_status[0]
                 self._send_json({
                     "ok": True,
-                    "device": info,
-                    "stream": self.st.worker.status(),
-                    "recording": self.st.media.recording_status(),
+                    "cameras": cams_status,
+                    "view_mode": self.st.cfg.view_mode,
+                    "device": primary["device"],
+                    "stream": primary["stream"],
+                    "recording": primary["recording"],
                     "qualities": QUALITY_PRESETS,
                     "config": {
-                        "quality": self.st.cfg.quality,
-                        "mjpeg_quality": self.st.cfg.mjpeg_quality,
+                        "quality": primary["slot"]["quality"],
+                        "mjpeg_quality": primary["slot"]["mjpeg_quality"],
                         "ffmpeg": self.st.cfg.resolved_ffmpeg(),
                         "libusb": self.st.cfg.resolved_libusb(),
                     },
@@ -196,32 +482,42 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/devices":
-                devs = list_avfoundation_devices(self.st.cfg.resolved_ffmpeg())
+                devs = list_capture_devices(self.st.cfg.resolved_ffmpeg())
+                usb_list = enumerate_obsbot_usb_devices(self.st.cfg.resolved_libusb(), self.st.cfg.vid)
+                primary = self.st.get_camera()
                 self._send_json({
                     "ok": True,
-                    "usb": self.st.uvc.probe_device_info(),
+                    "backend": devs.get("backend"),
+                    "usb": primary.uvc.probe_device_info(),
+                    "usb_devices": usb_list,
+                    "capture": devs,
                     "avfoundation": devs,
                 })
                 return
 
             if path == "/api/ptz":
-                self._send_json({"ok": True, "ptz": self.st.uvc.get_ptz()})
+                cam = self._resolve_cam(query)
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "ptz": cam.uvc.get_ptz()})
                 return
 
             if path == "/api/controls":
-                self._send_json({"ok": True, "controls": self.st.uvc.get_all_controls()})
+                cam = self._resolve_cam(query)
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "controls": cam.uvc.get_all_controls()})
                 return
 
             if path == "/api/vendor/status":
+                cam = self._resolve_cam(query)
                 self._send_json({
                     "ok": True,
-                    "vendor": self.st.xu.get_status(),
-                    "hw_presets": self.st.xu.list_hw_presets(),
+                    "camera_id": cam.slot.id,
+                    "vendor": cam.xu.get_status(),
+                    "hw_presets": cam.xu.list_hw_presets(),
                 })
                 return
 
             if path == "/api/hw-presets":
-                self._send_json({"ok": True, "hw_presets": self.st.xu.list_hw_presets()})
+                cam = self._resolve_cam(query)
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "hw_presets": cam.xu.list_hw_presets()})
                 return
 
             if path == "/api/presets":
@@ -229,17 +525,20 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/captures":
+                cam = self.st.get_camera()
                 self._send_json({
                     "ok": True,
-                    "items": self.st.media.list_files(self.st.media.captures_dir, ".jpg"),
+                    "items": cam.media.list_files(cam.media.captures_dir, ".jpg"),
                 })
                 return
 
             if path == "/api/recordings":
+                cam = self._resolve_cam(query)
                 self._send_json({
                     "ok": True,
-                    "status": self.st.media.recording_status(),
-                    "items": self.st.media.list_files(self.st.media.recordings_dir, ".mp4"),
+                    "status": cam.media.recording_status(),
+                    "statuses": {c.slot.id: c.media.recording_status() for c in self.st.ordered_cameras()},
+                    "items": cam.media.list_files(cam.media.recordings_dir, ".mp4"),
                 })
                 return
 
@@ -248,7 +547,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 if "/" in name or "\\" in name or name.startswith("."):
                     self._send_json({"ok": False, "error": "Invalid filename"}, 400)
                     return
-                self._serve_file_with_range(self.st.media.captures_dir / name)
+                cam = self.st.get_camera()
+                self._serve_file_with_range(cam.media.captures_dir / name)
                 return
 
             if path.startswith("/recordings/"):
@@ -256,97 +556,188 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 if "/" in name or "\\" in name or name.startswith("."):
                     self._send_json({"ok": False, "error": "Invalid filename"}, 400)
                     return
-                self._serve_file_with_range(self.st.media.recordings_dir / name)
+                cam = self.st.get_camera()
+                self._serve_file_with_range(cam.media.recordings_dir / name)
                 return
 
             self._send_json({"ok": False, "error": f"Not found: {path}"}, 404)
-        except (UVCError, ValueError, RuntimeError) as exc:
+        except (ValueError, KeyError, TypeError) as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 400)
+        except (UVCError, RuntimeError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, 500)
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
 
         try:
             body = self._read_json()
 
+            if path == "/api/cameras/config":
+                if body.get("view_mode") in ("split", "pip", "single"):
+                    self.st.cfg.view_mode = body["view_mode"]
+                if body.get("cam") or body.get("camera_id"):
+                    cam = self._resolve_cam(query, body)
+                    need_restart = False
+                    if "label" in body and str(body["label"]).strip():
+                        cam.slot.label = str(body["label"]).strip()[:32]
+                    if "video_index" in body and body["video_index"] is not None:
+                        new_vidx = int(body["video_index"])
+                        if cam.slot.video_index != new_vidx:
+                            cam.slot.video_index = new_vidx
+                            need_restart = True
+                            # Auto-sync USB controller handle to match the newly bound physical video device
+                            try:
+                                devs = list_capture_devices(self.st.cfg.resolved_ffmpeg())
+                                vdev = next((d for d in devs.get("video", []) if d["index"] == new_vidx), None)
+                                cam.slot.video_device_id = str(vdev.get("device_id") or "") if vdev else ""
+                                if vdev and vdev.get("usb_bus") is not None:
+                                    usb_devs = enumerate_obsbot_usb_devices(self.st.cfg.resolved_libusb(), self.st.cfg.vid)
+                                    ud = next((u for u in usb_devs if u["usb_bus"] == vdev["usb_bus"]), None)
+                                    if ud:
+                                        cam.slot.usb_bus = ud["usb_bus"]
+                                        cam.slot.usb_address = ud["usb_address"]
+                                        cam.slot.usb_serial = ""
+                                        cam.uvc.rebind_usb(ud["usb_bus"], ud["usb_address"])
+                                        cam.xu._sys_cache = None
+                                else:
+                                    cam.slot.usb_bus = -1
+                                    cam.slot.usb_address = -1
+                                    cam.slot.usb_serial = ""
+                                    cam.uvc.rebind_usb(-1, -1)
+                                    cam.xu._sys_cache = None
+                            except Exception:
+                                pass
+                    if "audio_index" in body:
+                        val = body["audio_index"]
+                        cam.slot.audio_index = -1 if val in (None, "", -1, "-1") else int(val)
+                    if body.get("quality") in QUALITY_PRESETS:
+                        if cam.slot.quality != body["quality"]:
+                            cam.slot.quality = body["quality"]
+                            need_restart = True
+                    if body.get("mjpeg_quality") is not None:
+                        mq = max(1, min(15, int(body["mjpeg_quality"])))
+                        if cam.slot.mjpeg_quality != mq:
+                            cam.slot.mjpeg_quality = mq
+                            need_restart = True
+                    if need_restart and cam.worker.status()["running"]:
+                        cam.worker.restart()
+                save_config(self.st.cfg)
+                self._send_json({
+                    "ok": True,
+                    "view_mode": self.st.cfg.view_mode,
+                    "cameras": [c.status_dict() for c in self.st.ordered_cameras()],
+                })
+                return
+
+            if path == "/api/cameras/swap-usb":
+                cams = self.st.swap_usb_bindings()
+                self._send_json({"ok": True, "cameras": cams})
+                return
+
+            if path == "/api/cameras/sync-usb":
+                cams = self.st.sync_usb_from_hardware()
+                self._send_json({"ok": True, "cameras": cams})
+                return
+
+            if path == "/api/cameras/swap-order":
+                order = self.st.swap_camera_order()
+                self._send_json({
+                    "ok": True,
+                    "order": order,
+                    "cameras": [c.status_dict() for c in self.st.ordered_cameras()],
+                })
+                return
+
+            if path == "/api/cameras/identify":
+                cam = self._resolve_cam(query, body)
+                res = cam.identify_blink()
+                self._send_json({"ok": True, **res})
+                return
+
             if path == "/api/ptz/move":
-                self.st.xu.ensure_awake()
-                ptz = self.st.uvc.set_ptz(
+                cam = self._resolve_cam(query, body)
+                cam.xu.ensure_awake()
+                ptz = cam.uvc.set_ptz(
                     pan_deg=body.get("pan_deg"),
                     tilt_deg=body.get("tilt_deg"),
                     zoom=body.get("zoom"),
                 )
-                self._send_json({"ok": True, "ptz": ptz})
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "ptz": ptz})
                 return
 
             if path == "/api/ptz/step":
-                self.st.xu.ensure_awake()
-                ptz = self.st.uvc.step_ptz(
+                cam = self._resolve_cam(query, body)
+                cam.xu.ensure_awake()
+                ptz = cam.uvc.step_ptz(
                     dpan_deg=float(body.get("dpan_deg") or 0.0),
                     dtilt_deg=float(body.get("dtilt_deg") or 0.0),
                     dzoom=int(body.get("dzoom") or 0),
                 )
-                self._send_json({"ok": True, "ptz": ptz})
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "ptz": ptz})
                 return
 
             if path == "/api/ptz/center":
-                self.st.xu.ensure_awake()
+                cam = self._resolve_cam(query, body)
+                cam.xu.ensure_awake()
                 reset_zoom = bool(body.get("reset_zoom", False))
                 try:
-                    self.st.xu.gimbal_reset()
+                    cam.xu.gimbal_reset()
                     if reset_zoom:
-                        self.st.xu.set_isp_zoom(1.0)
+                        cam.xu.set_isp_zoom(1.0)
                 except UVCError:
                     pass
-                ptz = self.st.uvc.center(reset_zoom=reset_zoom)
-                self._send_json({"ok": True, "ptz": ptz})
+                ptz = cam.uvc.center(reset_zoom=reset_zoom)
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "ptz": ptz})
                 return
 
             if path == "/api/ptz/velocity":
-                res = self.st.xu.gimbal_velocity(
+                cam = self._resolve_cam(query, body)
+                res = cam.xu.gimbal_velocity(
                     pitch=float(body.get("pitch") or 0.0),
                     yaw=float(body.get("yaw") or 0.0),
                 )
-                self._send_json({"ok": True, "velocity": res})
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "velocity": res})
                 return
 
             if path == "/api/vendor/set":
+                cam = self._resolve_cam(query, body)
                 applied: dict[str, Any] = {}
                 if "ai_mode" in body:
-                    applied["ai_mode"] = self.st.xu.set_ai_mode(body["ai_mode"])
+                    applied["ai_mode"] = cam.xu.set_ai_mode(body["ai_mode"])
                 if "sleep" in body:
-                    applied["sleep"] = self.st.xu.set_sleep(bool(body["sleep"]))
+                    applied["sleep"] = cam.xu.set_sleep(bool(body["sleep"]))
                 if "hdr" in body:
-                    applied["hdr"] = self.st.xu.set_hdr(bool(body["hdr"]))
+                    applied["hdr"] = cam.xu.set_hdr(bool(body["hdr"]))
                 if "mirror" in body:
-                    applied["mirror"] = self.st.xu.set_mirror(bool(body["mirror"]))
+                    applied["mirror"] = cam.xu.set_mirror(bool(body["mirror"]))
                 if "face_ae" in body:
-                    applied["face_ae"] = self.st.xu.set_face_ae(bool(body["face_ae"]))
+                    applied["face_ae"] = cam.xu.set_face_ae(bool(body["face_ae"]))
                 if "face_af" in body:
-                    applied["face_af"] = self.st.xu.set_face_af(bool(body["face_af"]))
+                    applied["face_af"] = cam.xu.set_face_af(bool(body["face_af"]))
                 if "noise_reduction" in body:
-                    applied["noise_reduction"] = self.st.xu.set_noise_reduction(bool(body["noise_reduction"]))
+                    applied["noise_reduction"] = cam.xu.set_noise_reduction(bool(body["noise_reduction"]))
                 if "auto_gain" in body:
-                    applied["auto_gain"] = self.st.xu.set_auto_gain(bool(body["auto_gain"]))
+                    applied["auto_gain"] = cam.xu.set_auto_gain(bool(body["auto_gain"]))
                 if "mic_during_sleep" in body:
-                    applied["mic_during_sleep"] = self.st.xu.set_mic_during_sleep(bool(body["mic_during_sleep"]))
+                    applied["mic_during_sleep"] = cam.xu.set_mic_during_sleep(bool(body["mic_during_sleep"]))
                 if "pickup_distance" in body:
-                    applied["pickup_distance"] = self.st.xu.set_pickup_distance(int(body["pickup_distance"]))
+                    applied["pickup_distance"] = cam.xu.set_pickup_distance(int(body["pickup_distance"]))
                 if "status_light" in body:
-                    applied["status_light"] = self.st.xu.set_status_light(int(body["status_light"]))
+                    applied["status_light"] = cam.xu.set_status_light(int(body["status_light"]))
                 if "auto_sleep_enabled" in body or "auto_sleep_sec" in body:
-                    cur = self.st.xu.get_status()
+                    cur = cam.xu.get_status()
                     en = bool(body.get("auto_sleep_enabled", cur["auto_sleep_enabled"]))
                     sec = int(body.get("auto_sleep_sec", cur["auto_sleep_sec"] or 120))
-                    applied.update(self.st.xu.set_auto_sleep(en, sec))
+                    applied.update(cam.xu.set_auto_sleep(en, sec))
                 if "zoom_factor" in body:
-                    applied["zoom_factor"] = self.st.xu.set_isp_zoom(float(body["zoom_factor"]))
+                    applied["zoom_factor"] = cam.xu.set_isp_zoom(float(body["zoom_factor"]))
                 if "gimbal_reverse" in body:
-                    applied["gimbal_reverse"] = self.st.xu.gimbal_reverse(bool(body["gimbal_reverse"]))
+                    applied["gimbal_reverse"] = cam.xu.gimbal_reverse(bool(body["gimbal_reverse"]))
                 g_keys = ("gesture_all", "gesture_locked_target", "gesture_zoom", "gesture_dynamic_zoom", "gesture_direction_flip", "gesture_zoom_factor")
                 if any(k in body for k in g_keys):
-                    applied["gestures"] = self.st.xu.set_gestures(
+                    applied["gestures"] = cam.xu.set_gestures(
                         locked_target=body.get("gesture_locked_target"),
                         zoom=body.get("gesture_zoom"),
                         dynamic_zoom=body.get("gesture_dynamic_zoom"),
@@ -354,105 +745,196 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                         zoom_factor=body.get("gesture_zoom_factor"),
                         all_enabled=body.get("gesture_all"),
                     )
-                self._send_json({"ok": True, "applied": applied, "vendor": self.st.xu.get_status()})
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "applied": applied, "vendor": cam.xu.get_status()})
                 return
 
             if path == "/api/hw-presets/save":
-                res = self.st.xu.save_hw_preset(int(body["slot"]), str(body.get("name") or ""))
-                self._send_json({"ok": True, "saved": res, "hw_presets": self.st.xu.list_hw_presets()})
+                if "slot" not in body or body["slot"] is None:
+                    self._send_json({"ok": False, "error": "Provide hardware preset slot (0, 1, or 2)"}, 400)
+                    return
+                cam = self._resolve_cam(query, body)
+                res = cam.xu.save_hw_preset(int(body["slot"]), str(body.get("name") or ""))
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "saved": res, "hw_presets": cam.xu.list_hw_presets()})
                 return
 
             if path == "/api/hw-presets/recall":
-                self.st.xu.ensure_awake()
-                res = self.st.xu.recall_hw_preset(int(body["slot"]))
-                self._send_json({"ok": True, "recalled": res})
+                if "slot" not in body or body["slot"] is None:
+                    self._send_json({"ok": False, "error": "Provide hardware preset slot (0, 1, or 2)"}, 400)
+                    return
+                cam = self._resolve_cam(query, body)
+                cam.xu.ensure_awake()
+                res = cam.xu.recall_hw_preset(int(body["slot"]))
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "recalled": res})
                 return
 
             if path == "/api/control":
+                cam = self._resolve_cam(query, body)
                 if "controls" in body and isinstance(body["controls"], dict):
-                    applied = {k: self.st.uvc.set_control(k, v) for k, v in body["controls"].items()}
-                    self._send_json({"ok": True, "applied": applied})
+                    applied = {k: cam.uvc.set_control(k, v) for k, v in body["controls"].items()}
+                    self._send_json({"ok": True, "camera_id": cam.slot.id, "applied": applied})
                     return
                 name = body.get("name")
                 if not name or "value" not in body:
                     self._send_json({"ok": False, "error": "Provide name and value"}, 400)
                     return
-                val = self.st.uvc.set_control(str(name), body["value"])
-                self._send_json({"ok": True, "name": name, "value": val})
+                val = cam.uvc.set_control(str(name), body["value"])
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "name": name, "value": val})
                 return
 
             if path == "/api/controls/reset":
-                res = self.st.uvc.reset_image_defaults()
-                self._send_json({"ok": True, "reset": res, "controls": self.st.uvc.get_all_controls()})
+                cam = self._resolve_cam(query, body)
+                res = cam.uvc.reset_image_defaults()
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "reset": res, "controls": cam.uvc.get_all_controls()})
                 return
 
             if path == "/api/presets/save":
+                cam = self._resolve_cam(query, body)
                 pid = str(body.get("id") or "").strip()
                 if not pid:
                     self._send_json({"ok": False, "error": "Preset id is required"}, 400)
                     return
-                ptz = self.st.uvc.get_ptz()
+                ptz = cam.uvc.get_ptz()
                 presets = load_presets()
                 presets[pid] = {
                     "id": pid,
+                    "camera_id": cam.slot.id,
                     "name": str(body.get("name") or f"Preset {pid}").strip(),
                     "pan_deg": ptz["pan_deg"],
                     "tilt_deg": ptz["tilt_deg"],
                     "zoom": ptz["zoom"],
                 }
                 save_presets(presets)
-                self._send_json({"ok": True, "preset": presets[pid], "presets": presets})
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "preset": presets[pid], "presets": presets})
                 return
 
             if path == "/api/presets/goto":
+                cam = self._resolve_cam(query, body)
                 pid = str(body.get("id") or "").strip()
                 presets = load_presets()
                 if pid not in presets:
                     self._send_json({"ok": False, "error": f"Preset '{pid}' not found"}, 404)
                     return
                 p = presets[pid]
-                self.st.xu.ensure_awake()
-                ptz = self.st.uvc.set_ptz(pan_deg=p["pan_deg"], tilt_deg=p["tilt_deg"], zoom=p["zoom"])
-                self._send_json({"ok": True, "preset": p, "ptz": ptz})
+                cam.xu.ensure_awake()
+                ptz = cam.uvc.set_ptz(pan_deg=p["pan_deg"], tilt_deg=p["tilt_deg"], zoom=p["zoom"])
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "preset": p, "ptz": ptz})
                 return
 
             if path == "/api/stream/quality":
+                cam = self._resolve_cam(query, body)
                 q = body.get("quality")
-                if q and q in QUALITY_PRESETS:
-                    self.st.cfg.quality = q
+                if q is not None:
+                    if q not in QUALITY_PRESETS:
+                        self._send_json({"ok": False, "error": f"Unknown quality '{q}'. Choose from: {list(QUALITY_PRESETS)}"}, 400)
+                        return
+                    cam.slot.quality = q
+                    if cam.slot.id == self.st.camera_order[0]:
+                        self.st.cfg.quality = q
                 if body.get("mjpeg_quality") is not None:
-                    self.st.cfg.mjpeg_quality = max(1, min(15, int(body["mjpeg_quality"])))
+                    mq = max(1, min(15, int(body["mjpeg_quality"])))
+                    cam.slot.mjpeg_quality = mq
+                    if cam.slot.id == self.st.camera_order[0]:
+                        self.st.cfg.mjpeg_quality = mq
                 save_config(self.st.cfg)
-                if self.st.worker.status()["running"]:
-                    self.st.worker.restart()
-                self._send_json({"ok": True, "stream": self.st.worker.status()})
+                if cam.worker.status()["running"]:
+                    cam.worker.restart()
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "stream": cam.worker.status()})
                 return
 
             if path == "/api/stream/stop":
-                self.st.worker.stop()
-                self._send_json({"ok": True, "stream": self.st.worker.status()})
+                cam = self._resolve_cam(query, body)
+                cam.worker.stop()
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "stream": cam.worker.status()})
+                return
+
+            if path == "/api/stream/stop-all":
+                for c in self.st.ordered_cameras():
+                    c.worker.stop()
+                self._send_json({
+                    "ok": True,
+                    "streams": {c.slot.id: c.worker.status() for c in self.st.ordered_cameras()},
+                })
                 return
 
             if path == "/api/snapshot":
-                item = self.st.media.save_snapshot(label=str(body.get("label") or "snap"))
-                self._send_json({"ok": True, "capture": item})
+                cam = self._resolve_cam(query, body)
+                item = cam.media.save_snapshot(label=str(body.get("label") or "snap"))
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "capture": item})
                 return
 
             if path == "/api/record/start":
-                st = self.st.media.start_recording(
+                cam = self._resolve_cam(query, body)
+                st = cam.media.start_recording(
                     with_audio=bool(body.get("with_audio", True)),
                     label=str(body.get("label") or "rec"),
                 )
-                self._send_json({"ok": True, "recording": st})
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "recording": st})
                 return
 
             if path == "/api/record/stop":
-                st = self.st.media.stop_recording()
-                self._send_json({"ok": True, "recording": st})
+                cam = self._resolve_cam(query, body)
+                st = cam.media.stop_recording()
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "recording": st})
+                return
+
+            if path == "/api/media/open-folder":
+                kind = str(body.get("kind") or "recordings")
+                cam = self.st.get_camera()
+                folder = cam.media.captures_dir if kind == "captures" else cam.media.recordings_dir
+                open_folder_in_file_manager(folder)
+                self._send_json({"ok": True, "path": str(folder)})
+                return
+
+            if path == "/api/record/start-all":
+                with_audio = bool(body.get("with_audio", True))
+                label = str(body.get("label") or "sync")
+                av_devs = list_capture_devices(self.st.cfg.resolved_ffmpeg())
+                results: dict[str, Any] = {}
+                errors: dict[str, str] = {}
+                lock = threading.Lock()
+
+                def _start_one(c: CameraUnit) -> None:
+                    try:
+                        st = c.media.start_recording(with_audio=with_audio, label=label, av_devices=av_devs)
+                        with lock:
+                            results[c.slot.id] = st
+                    except Exception as exc:
+                        with lock:
+                            errors[c.slot.id] = str(exc)
+
+                threads = [threading.Thread(target=_start_one, args=(c,)) for c in self.st.ordered_cameras()]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self._send_json({
+                    "ok": len(results) > 0,
+                    "recordings": results,
+                    "errors": errors,
+                }, 200 if results else 500)
+                return
+
+            if path == "/api/record/stop-all":
+                results = {}
+                lock = threading.Lock()
+
+                def _stop_one(c: CameraUnit) -> None:
+                    st = c.media.stop_recording()
+                    with lock:
+                        results[c.slot.id] = st
+
+                threads = [threading.Thread(target=_stop_one, args=(c,)) for c in self.st.ordered_cameras()]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self._send_json({"ok": True, "recordings": results})
                 return
 
             self._send_json({"ok": False, "error": f"Not found: {path}"}, 404)
-        except (UVCError, ValueError, RuntimeError) as exc:
+        except (ValueError, KeyError, TypeError) as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 400)
+        except (UVCError, RuntimeError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, 500)
 
     def do_DELETE(self) -> None:
@@ -473,13 +955,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
             if path.startswith("/api/captures/"):
                 name = urllib.parse.unquote(path[len("/api/captures/"):])
-                ok = self.st.media.delete_file(self.st.media.captures_dir, name)
+                cam = self.st.get_camera()
+                ok = cam.media.delete_file(cam.media.captures_dir, name)
                 self._send_json({"ok": ok, "deleted": name}, 200 if ok else 404)
                 return
 
             if path.startswith("/api/recordings/"):
                 name = urllib.parse.unquote(path[len("/api/recordings/"):])
-                ok = self.st.media.delete_file(self.st.media.recordings_dir, name)
+                cam = self.st.get_camera()
+                ok = cam.media.delete_file(cam.media.recordings_dir, name)
                 self._send_json({"ok": ok, "deleted": name}, 200 if ok else 404)
                 return
 
@@ -491,11 +975,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 def main() -> int:
     cfg = load_config()
     state = ConsoleState(cfg)
+    atexit.register(state.shutdown)
     httpd = ConsoleHTTPServer((cfg.listen_host, cfg.listen_port), ConsoleHandler, state)
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
-        state.shutdown()
-        os._exit(0)
+        # Never acquire locks or join threads inside a signal handler; shut down from a helper thread.
+        threading.Thread(target=httpd.shutdown, name="obsbot-sig-shutdown", daemon=True).start()
 
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
@@ -504,6 +989,13 @@ def main() -> int:
     print(f"OBSBOT Camera Console listening on {url}", flush=True)
     print(f"  ffmpeg : {cfg.resolved_ffmpeg()}", flush=True)
     print(f"  libusb : {cfg.resolved_libusb()}", flush=True)
+    for c in state.ordered_cameras():
+        print(
+            f"  camera : {c.slot.id} ({c.slot.label}) "
+            f"video={c.slot.video_index} audio={c.slot.audio_index} "
+            f"usb=bus:{c.slot.usb_bus}/addr:{c.slot.usb_address} quality={c.slot.quality}",
+            flush=True,
+        )
     try:
         httpd.serve_forever()
     finally:

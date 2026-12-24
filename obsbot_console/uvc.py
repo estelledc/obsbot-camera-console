@@ -74,13 +74,109 @@ def clamp(val: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, val))
 
 
+class _LibusbDeviceDescriptor(ctypes.Structure):
+    _fields_ = [
+        ("bLength", ctypes.c_uint8),
+        ("bDescriptorType", ctypes.c_uint8),
+        ("bcdUSB", ctypes.c_uint16),
+        ("bDeviceClass", ctypes.c_uint8),
+        ("bDeviceSubClass", ctypes.c_uint8),
+        ("bDeviceProtocol", ctypes.c_uint8),
+        ("bMaxPacketSize0", ctypes.c_uint8),
+        ("idVendor", ctypes.c_uint16),
+        ("idProduct", ctypes.c_uint16),
+        ("bcdDevice", ctypes.c_uint16),
+        ("iManufacturer", ctypes.c_uint8),
+        ("iProduct", ctypes.c_uint8),
+        ("iSerialNumber", ctypes.c_uint8),
+        ("bNumConfigurations", ctypes.c_uint8),
+    ]
+
+
+def _configure_libusb(lib: ctypes.CDLL) -> None:
+    lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    lib.libusb_init.restype = ctypes.c_int
+    lib.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
+    lib.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
+    lib.libusb_get_device_list.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))]
+    lib.libusb_get_device_list.restype = ctypes.c_ssize_t
+    lib.libusb_free_device_list.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+    lib.libusb_free_device_list.restype = None
+    lib.libusb_get_device_descriptor.argtypes = [ctypes.c_void_p, ctypes.POINTER(_LibusbDeviceDescriptor)]
+    lib.libusb_get_device_descriptor.restype = ctypes.c_int
+    lib.libusb_get_bus_number.argtypes = [ctypes.c_void_p]
+    lib.libusb_get_bus_number.restype = ctypes.c_uint8
+    lib.libusb_get_device_address.argtypes = [ctypes.c_void_p]
+    lib.libusb_get_device_address.restype = ctypes.c_uint8
+    lib.libusb_open.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.libusb_open.restype = ctypes.c_int
+    lib.libusb_control_transfer.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint8,
+        ctypes.c_uint16, ctypes.c_uint16, ctypes.c_char_p, ctypes.c_uint16, ctypes.c_uint,
+    ]
+    lib.libusb_control_transfer.restype = ctypes.c_int
+    lib.libusb_close.argtypes = [ctypes.c_void_p]
+    lib.libusb_exit.argtypes = [ctypes.c_void_p]
+
+
+def enumerate_obsbot_usb_devices(libusb_path: str | None = None, vid: int = OBSBOT_VID) -> list[dict[str, Any]]:
+    """Enumerate all connected OBSBOT USB devices with bus/address identifiers."""
+    path = libusb_path or find_libusb()
+    if not path:
+        return []
+    lib = ctypes.CDLL(path)
+    _configure_libusb(lib)
+    ctx = ctypes.c_void_p()
+    if lib.libusb_init(ctypes.byref(ctx)) != 0:
+        return []
+    devices: list[dict[str, Any]] = []
+    dev_list = ctypes.POINTER(ctypes.c_void_p)()
+    try:
+        cnt = lib.libusb_get_device_list(ctx, ctypes.byref(dev_list))
+        if cnt < 0:
+            return []
+        for i in range(cnt):
+            dev = dev_list[i]
+            desc = _LibusbDeviceDescriptor()
+            if lib.libusb_get_device_descriptor(dev, ctypes.byref(desc)) != 0:
+                continue
+            if desc.idVendor != vid:
+                continue
+            bus = int(lib.libusb_get_bus_number(dev))
+            addr = int(lib.libusb_get_device_address(dev))
+            devices.append({
+                "vid": int(desc.idVendor),
+                "pid": int(desc.idProduct),
+                "vid_hex": f"0x{desc.idVendor:04x}",
+                "pid_hex": f"0x{desc.idProduct:04x}",
+                "model": OBSBOT_KNOWN_PIDS.get(int(desc.idProduct), f"OBSBOT (0x{desc.idProduct:04x})"),
+                "usb_bus": bus,
+                "usb_address": addr,
+            })
+        devices.sort(key=lambda d: (d["usb_bus"], d["usb_address"]))
+    finally:
+        if dev_list:
+            lib.libusb_free_device_list(dev_list, 1)
+        lib.libusb_exit(ctx)
+    return devices
+
+
 class OBSBOTUVCController:
     """Thread-safe direct USB/UVC controller for OBSBOT cameras."""
 
-    def __init__(self, vid: int = OBSBOT_VID, pid: int = 0xFEFF, libusb_path: str | None = None):
+    def __init__(
+        self,
+        vid: int = OBSBOT_VID,
+        pid: int = 0xFEFF,
+        libusb_path: str | None = None,
+        usb_bus: int | None = None,
+        usb_address: int | None = None,
+    ):
         self.vid = vid
         self.pid = pid
         self.libusb_path = libusb_path or find_libusb()
+        self.usb_bus = usb_bus
+        self.usb_address = usb_address
         self._lock = threading.RLock()
         self._lib: ctypes.CDLL | None = None
         self._ctx: ctypes.c_void_p | None = None
@@ -94,17 +190,7 @@ class OBSBOTUVCController:
         if not self.libusb_path:
             raise UVCError("libusb-1.0 not found. Install via `brew install libusb` or set OBSBOT_LIBUSB.")
         lib = ctypes.CDLL(self.libusb_path)
-        lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-        lib.libusb_init.restype = ctypes.c_int
-        lib.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
-        lib.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
-        lib.libusb_control_transfer.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint8,
-            ctypes.c_uint16, ctypes.c_uint16, ctypes.c_char_p, ctypes.c_uint16, ctypes.c_uint,
-        ]
-        lib.libusb_control_transfer.restype = ctypes.c_int
-        lib.libusb_close.argtypes = [ctypes.c_void_p]
-        lib.libusb_exit.argtypes = [ctypes.c_void_p]
+        _configure_libusb(lib)
         ctx = ctypes.c_void_p()
         rc = lib.libusb_init(ctypes.byref(ctx))
         if rc != 0:
@@ -113,24 +199,67 @@ class OBSBOTUVCController:
         self._ctx = ctx
         return lib
 
+    def _open_by_bus_address(self, lib: ctypes.CDLL) -> ctypes.c_void_p | None:
+        dev_list = ctypes.POINTER(ctypes.c_void_p)()
+        cnt = lib.libusb_get_device_list(self._ctx, ctypes.byref(dev_list))
+        if cnt < 0:
+            return None
+        try:
+            for i in range(cnt):
+                dev = dev_list[i]
+                desc = _LibusbDeviceDescriptor()
+                if lib.libusb_get_device_descriptor(dev, ctypes.byref(desc)) != 0:
+                    continue
+                if desc.idVendor != self.vid:
+                    continue
+                bus = int(lib.libusb_get_bus_number(dev))
+                addr = int(lib.libusb_get_device_address(dev))
+                if bus == self.usb_bus and addr == self.usb_address:
+                    h = ctypes.c_void_p()
+                    rc = lib.libusb_open(dev, ctypes.byref(h))
+                    if rc == 0 and h:
+                        self.pid = int(desc.idProduct)
+                        return h
+                    raise UVCError(f"libusb_open(bus={bus}, addr={addr}) failed: {rc}")
+        finally:
+            if dev_list:
+                lib.libusb_free_device_list(dev_list, 1)
+        return None
+
     def _ensure_handle(self) -> ctypes.c_void_p:
+        if self.usb_bus == -1:
+            raise UVCError("Camera slot is bound to a non-OBSBOT video source (USB control disabled).")
         lib = self._ensure_lib()
         if self._handle:
             return self._handle
-        h = lib.libusb_open_device_with_vid_pid(self._ctx, self.vid, self.pid)
-        if not h:
-            # Try other known OBSBOT PIDs if default PID not present
-            for alt_pid in OBSBOT_KNOWN_PIDS:
-                if alt_pid == self.pid:
-                    continue
-                h = lib.libusb_open_device_with_vid_pid(self._ctx, self.vid, alt_pid)
-                if h:
-                    self.pid = alt_pid
-                    break
-        if not h:
-            raise UVCError(f"OBSBOT USB device (VID 0x{self.vid:04x}, PID 0x{self.pid:04x}) not connected.")
+        h: ctypes.c_void_p | None = None
+        if self.usb_bus is not None and self.usb_address is not None:
+            h = self._open_by_bus_address(lib)
+            if not h:
+                raise UVCError(
+                    f"OBSBOT USB device (VID 0x{self.vid:04x}, bus={self.usb_bus}, addr={self.usb_address}) not connected."
+                )
+        else:
+            h = lib.libusb_open_device_with_vid_pid(self._ctx, self.vid, self.pid)
+            if not h:
+                # Try other known OBSBOT PIDs if default PID not present
+                for alt_pid in OBSBOT_KNOWN_PIDS:
+                    if alt_pid == self.pid:
+                        continue
+                    h = lib.libusb_open_device_with_vid_pid(self._ctx, self.vid, alt_pid)
+                    if h:
+                        self.pid = alt_pid
+                        break
+            if not h:
+                raise UVCError(f"OBSBOT USB device (VID 0x{self.vid:04x}, PID 0x{self.pid:04x}) not connected.")
         self._handle = h
         return h
+
+    def rebind_usb(self, usb_bus: int | None, usb_address: int | None) -> None:
+        with self._lock:
+            self.close()
+            self.usb_bus = usb_bus
+            self.usb_address = usb_address
 
     def close(self) -> None:
         with self._lock:
@@ -297,6 +426,8 @@ class OBSBOTUVCController:
             "vid": f"0x{self.vid:04x}",
             "pid": f"0x{self.pid:04x}",
             "model": OBSBOT_KNOWN_PIDS.get(self.pid, f"OBSBOT (0x{self.pid:04x})"),
+            "usb_bus": self.usb_bus,
+            "usb_address": self.usb_address,
             "libusb": self.libusb_path,
             "ptz": ptz,
             "error": err,

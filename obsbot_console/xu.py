@@ -214,7 +214,15 @@ class OBSBOTVendorController:
             code = int(mode)
             if code not in AI_MODES:
                 raise ValueError(f"Invalid AI mode code {code} (0..3)")
-        self.send_short(0x16, struct.pack("<H", code), settle_sec=0.18)
+        self.send_short(0x16, struct.pack("<H", code), settle_sec=0.25)
+        for _ in range(4):
+            try:
+                raw = self._xu_get(SEL_STATUS)
+                if len(raw) > 24 and raw[24] == code:
+                    break
+            except UVCError:
+                pass
+            time.sleep(0.08)
         return AI_MODES[code]
 
     def set_sleep(self, asleep: bool) -> bool:

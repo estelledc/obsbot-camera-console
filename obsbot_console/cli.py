@@ -5,20 +5,24 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 from typing import Any
 
-from .config import QUALITY_PRESETS, load_config, load_presets, save_presets
+from .config import QUALITY_PRESETS, CameraSlotConfig, load_config, load_presets, save_presets
+from .http_api import discover_camera_slots
 from .media import MediaManager
-from .uvc import OBSBOTUVCController, SCALAR_CONTROLS, UVCError
-from .worker import StreamMjpegWorker, list_avfoundation_devices
+from .platform_media import detect_capture_backend, list_capture_devices
+from .uvc import OBSBOTUVCController, SCALAR_CONTROLS, UVCError, enumerate_obsbot_usb_devices
+from .worker import StreamMjpegWorker
 from .xu import AI_MODE_BY_NAME, OBSBOTVendorController
 
 COMMAND_CATALOG = [
     {"cmd": "commands", "safety": "read", "desc": "List all CLI commands and safety levels"},
+    {"cmd": "cameras", "safety": "read", "desc": "List all configured/connected cameras and their IDs (use --cam <id> to target one)"},
     {"cmd": "status", "safety": "read", "desc": "Device connection, PTZ position, and tool paths"},
     {"cmd": "vendor", "safety": "read", "desc": "Read OBSBOT hardware features (AI, gestures, HDR, audio, sleep, firmware)"},
-    {"cmd": "devices", "safety": "read", "desc": "List USB and AVFoundation video/audio devices"},
+    {"cmd": "devices", "safety": "read", "desc": "List USB and OS capture video/audio devices"},
     {"cmd": "controls", "safety": "read", "desc": "Read all UVC control values and min/max/default ranges"},
     {"cmd": "ptz get", "safety": "read", "desc": "Get current pan/tilt angles (deg) and zoom"},
     {"cmd": "ptz move", "safety": "write", "desc": "Move to absolute --pan/--tilt (deg) and/or --zoom"},
@@ -55,9 +59,11 @@ def _emit(payload: dict[str, Any], pretty: bool, code: int = 0) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="obsbotctl", description="JSON CLI for OBSBOT USB PTZ cameras")
     p.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
+    p.add_argument("--cam", default=None, help="Target camera ID (e.g. cam1, cam2, or 1, 2)")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("commands", help="List available commands")
+    sub.add_parser("cameras", help="List all configured/connected cameras")
     sub.add_parser("status", help="Show camera status")
     sub.add_parser("vendor", help="Show OBSBOT vendor hardware status (AI/HDR/gestures/audio/sleep)")
     sub.add_parser("devices", help="List USB and AVFoundation devices")
@@ -143,83 +149,165 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec = sub.add_parser("rec", help="Record an MP4 clip")
     p_rec.add_argument("--duration", type=float, default=5.0, help="Duration in seconds")
     p_rec.add_argument("--no-audio", action="store_true", help="Disable microphone audio")
+    p_rec.add_argument("--all", action="store_true", help="Record all connected cameras simultaneously")
     p_rec.add_argument("--label", default="cli")
 
     return p
 
 
+def _select_slot(slots: list[CameraSlotConfig], cam_arg: str | None) -> tuple[int, CameraSlotConfig]:
+    if not cam_arg:
+        return 0, slots[0]
+    raw = cam_arg.strip()
+    norm = f"cam{raw}" if raw.isdigit() else raw
+    for idx, slot in enumerate(slots):
+        if slot.id == norm or slot.label.lower() == raw.lower():
+            return idx, slot
+    avail = [s.id for s in slots]
+    raise ValueError(f"Unknown camera '{cam_arg}'. Available: {avail}")
+
+
+def _hoist_global_flags(argv: list[str]) -> list[str]:
+    """Allow --cam and --pretty to be placed either before or after subcommands."""
+    hoisted: list[str] = []
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--pretty":
+            hoisted.append(tok)
+            i += 1
+        elif tok == "--cam" and i + 1 < len(argv):
+            hoisted.extend([tok, argv[i + 1]])
+            i += 2
+        elif tok.startswith("--cam="):
+            hoisted.append(tok)
+            i += 1
+        else:
+            rest.append(tok)
+            i += 1
+    return hoisted + rest
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(_hoist_global_flags(raw_argv))
     pretty = bool(args.pretty)
 
     if args.command == "commands":
         return _emit({"ok": True, "commands": COMMAND_CATALOG, "controls": sorted(SCALAR_CONTROLS.keys())}, pretty)
 
     cfg = load_config()
-    uvc = OBSBOTUVCController(vid=cfg.vid, pid=cfg.pid, libusb_path=cfg.resolved_libusb())
+    slots = discover_camera_slots(cfg)
+
+    if args.command == "cameras":
+        items: list[dict[str, Any]] = []
+        for slot in slots:
+            c_uvc = OBSBOTUVCController(
+                vid=slot.vid,
+                pid=slot.pid,
+                libusb_path=cfg.resolved_libusb(),
+                usb_bus=slot.usb_bus,
+                usb_address=slot.usb_address,
+            )
+            try:
+                info = c_uvc.probe_device_info()
+            finally:
+                c_uvc.close()
+            items.append({
+                "id": slot.id,
+                "label": slot.label,
+                "slot": slot.to_dict(),
+                "device": info,
+            })
+        return _emit({"ok": True, "backend": detect_capture_backend(), "cameras": items}, pretty)
+
+    try:
+        slot_idx, slot = _select_slot(slots, args.cam)
+    except ValueError as exc:
+        return _emit({"ok": False, "error": str(exc)}, pretty, code=1)
+
+    uvc = OBSBOTUVCController(
+        vid=slot.vid,
+        pid=slot.pid,
+        libusb_path=cfg.resolved_libusb(),
+        usb_bus=slot.usb_bus,
+        usb_address=slot.usb_address,
+    )
     xu = OBSBOTVendorController(uvc)
     try:
         if args.command == "status":
             return _emit({
                 "ok": True,
+                "camera_id": slot.id,
+                "label": slot.label,
+                "backend": detect_capture_backend(),
                 "device": uvc.probe_device_info(),
                 "ffmpeg": cfg.resolved_ffmpeg(),
                 "qualities": list(QUALITY_PRESETS.keys()),
             }, pretty)
 
         if args.command == "vendor":
-            return _emit({"ok": True, "vendor": xu.get_status(), "hw_presets": xu.list_hw_presets()}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "vendor": xu.get_status(), "hw_presets": xu.list_hw_presets()}, pretty)
 
         if args.command == "devices":
+            cap = list_capture_devices(cfg.resolved_ffmpeg())
             return _emit({
                 "ok": True,
+                "camera_id": slot.id,
+                "backend": cap.get("backend"),
                 "usb": uvc.probe_device_info(),
-                "avfoundation": list_avfoundation_devices(cfg.resolved_ffmpeg()),
+                "usb_devices": enumerate_obsbot_usb_devices(cfg.resolved_libusb(), cfg.vid),
+                "capture": cap,
+                "avfoundation": cap,
             }, pretty)
 
         if args.command == "controls":
-            return _emit({"ok": True, "controls": uvc.get_all_controls()}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "controls": uvc.get_all_controls()}, pretty)
 
         if args.command == "reset-image":
-            return _emit({"ok": True, "reset": uvc.reset_image_defaults()}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "reset": uvc.reset_image_defaults()}, pretty)
 
         if args.command == "ptz":
             if args.ptz_cmd == "get":
-                return _emit({"ok": True, "ptz": uvc.get_ptz()}, pretty)
+                return _emit({"ok": True, "camera_id": slot.id, "ptz": uvc.get_ptz()}, pretty)
             if args.ptz_cmd == "move":
-                return _emit({"ok": True, "ptz": uvc.set_ptz(args.pan, args.tilt, args.zoom)}, pretty)
+                xu.ensure_awake()
+                return _emit({"ok": True, "camera_id": slot.id, "ptz": uvc.set_ptz(args.pan, args.tilt, args.zoom)}, pretty)
             if args.ptz_cmd == "step":
-                return _emit({"ok": True, "ptz": uvc.step_ptz(args.dpan, args.dtilt, args.dzoom)}, pretty)
+                xu.ensure_awake()
+                return _emit({"ok": True, "camera_id": slot.id, "ptz": uvc.step_ptz(args.dpan, args.dtilt, args.dzoom)}, pretty)
             if args.ptz_cmd == "center":
+                xu.ensure_awake()
                 try:
                     xu.gimbal_reset()
                     if args.reset_zoom:
                         xu.set_isp_zoom(1.0)
                 except UVCError:
                     pass
-                return _emit({"ok": True, "ptz": uvc.center(reset_zoom=args.reset_zoom)}, pretty)
+                return _emit({"ok": True, "camera_id": slot.id, "ptz": uvc.center(reset_zoom=args.reset_zoom)}, pretty)
 
         if args.command == "zoom":
-            return _emit({"ok": True, "ptz": uvc.set_ptz(zoom=args.value)}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "ptz": uvc.set_ptz(zoom=args.value)}, pretty)
 
         if args.command == "zoom-factor":
-            return _emit({"ok": True, "zoom_factor": xu.set_isp_zoom(args.factor)}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "zoom_factor": xu.set_isp_zoom(args.factor)}, pretty)
 
         if args.command == "ai":
-            return _emit({"ok": True, "ai_mode": xu.set_ai_mode(args.mode)}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "ai_mode": xu.set_ai_mode(args.mode)}, pretty)
 
         if args.command == "sleep":
-            return _emit({"ok": True, "sleep": xu.set_sleep(args.state == "on")}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "sleep": xu.set_sleep(args.state == "on")}, pretty)
 
         if args.command == "hdr":
-            return _emit({"ok": True, "hdr": xu.set_hdr(args.state == "on")}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "hdr": xu.set_hdr(args.state == "on")}, pretty)
 
         if args.command == "mirror":
-            return _emit({"ok": True, "mirror": xu.set_mirror(args.state == "on")}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "mirror": xu.set_mirror(args.state == "on")}, pretty)
 
         if args.command == "light":
-            return _emit({"ok": True, "status_light": xu.set_status_light(args.level)}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "status_light": xu.set_status_light(args.level)}, pretty)
 
         if args.command == "gesture":
             b = lambda x: None if x is None else (x == "on")
@@ -231,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
                 zoom_factor=args.factor,
                 all_enabled=b(args.all),
             )
-            return _emit({"ok": True, "gestures": res}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "gestures": res}, pretty)
 
         if args.command == "audio":
             applied: dict[str, Any] = {}
@@ -243,19 +331,20 @@ def main(argv: list[str] | None = None) -> int:
                 applied["mic_during_sleep"] = xu.set_mic_during_sleep(args.sleep_mic == "on")
             if args.pickup is not None:
                 applied["pickup_distance"] = xu.set_pickup_distance(args.pickup)
-            return _emit({"ok": True, "audio": applied}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "audio": applied}, pretty)
 
         if args.command == "hw-preset":
             if args.hp_cmd == "list":
-                return _emit({"ok": True, "hw_presets": xu.list_hw_presets()}, pretty)
+                return _emit({"ok": True, "camera_id": slot.id, "hw_presets": xu.list_hw_presets()}, pretty)
             if args.hp_cmd == "save":
-                return _emit({"ok": True, "saved": xu.save_hw_preset(args.slot, args.name)}, pretty)
+                return _emit({"ok": True, "camera_id": slot.id, "saved": xu.save_hw_preset(args.slot, args.name)}, pretty)
             if args.hp_cmd == "goto":
-                return _emit({"ok": True, "recalled": xu.recall_hw_preset(args.slot)}, pretty)
+                xu.ensure_awake()
+                return _emit({"ok": True, "camera_id": slot.id, "recalled": xu.recall_hw_preset(args.slot)}, pretty)
 
         if args.command == "set":
             val = uvc.set_control(args.name, args.value)
-            return _emit({"ok": True, "name": args.name, "value": val}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "name": args.name, "value": val}, pretty)
 
         if args.command == "preset":
             presets = load_presets()
@@ -265,19 +354,21 @@ def main(argv: list[str] | None = None) -> int:
                 ptz = uvc.get_ptz()
                 presets[args.id] = {
                     "id": args.id,
+                    "camera_id": slot.id,
                     "name": args.name or f"Preset {args.id}",
                     "pan_deg": ptz["pan_deg"],
                     "tilt_deg": ptz["tilt_deg"],
                     "zoom": ptz["zoom"],
                 }
                 save_presets(presets)
-                return _emit({"ok": True, "preset": presets[args.id]}, pretty)
+                return _emit({"ok": True, "camera_id": slot.id, "preset": presets[args.id]}, pretty)
             if args.preset_cmd == "goto":
                 if args.id not in presets:
                     return _emit({"ok": False, "error": f"Preset '{args.id}' not found"}, pretty, code=1)
                 p = presets[args.id]
+                xu.ensure_awake()
                 ptz = uvc.set_ptz(pan_deg=p["pan_deg"], tilt_deg=p["tilt_deg"], zoom=p["zoom"])
-                return _emit({"ok": True, "preset": p, "ptz": ptz}, pretty)
+                return _emit({"ok": True, "camera_id": slot.id, "preset": p, "ptz": ptz}, pretty)
             if args.preset_cmd == "delete":
                 if args.id not in presets:
                     return _emit({"ok": False, "error": f"Preset '{args.id}' not found"}, pretty, code=1)
@@ -286,21 +377,61 @@ def main(argv: list[str] | None = None) -> int:
                 return _emit({"ok": True, "deleted": args.id}, pretty)
 
         if args.command == "snap":
-            worker = StreamMjpegWorker(cfg)
-            media = MediaManager(cfg, worker)
+            worker = StreamMjpegWorker(cfg, slot=slot, occurrence=slot_idx)
+            media = MediaManager(cfg, worker, slot=slot, occurrence=slot_idx)
             try:
                 item = media.save_snapshot(label=args.label)
-                return _emit({"ok": True, "capture": item}, pretty)
+                return _emit({"ok": True, "camera_id": slot.id, "capture": item}, pretty)
             finally:
                 worker.stop()
 
         if args.command == "rec":
-            worker = StreamMjpegWorker(cfg)
-            media = MediaManager(cfg, worker)
+            if args.all:
+                cap_devs = list_capture_devices(cfg.resolved_ffmpeg())
+                managers: list[tuple[CameraSlotConfig, MediaManager]] = []
+                for idx, s in enumerate(slots):
+                    w = StreamMjpegWorker(cfg, slot=s, occurrence=idx)
+                    managers.append((s, MediaManager(cfg, w, slot=s, occurrence=idx)))
+                errors: dict[str, str] = {}
+                started: list[tuple[CameraSlotConfig, MediaManager]] = []
+                lock = threading.Lock()
+
+                def _start_rec(s: CameraSlotConfig, m: MediaManager) -> None:
+                    try:
+                        m.start_recording(with_audio=not args.no_audio, label=args.label, av_devices=cap_devs)
+                        with lock:
+                            started.append((s, m))
+                    except Exception as exc:
+                        with lock:
+                            errors[s.id] = str(exc)
+
+                t_start = [threading.Thread(target=_start_rec, args=(s, m)) for s, m in managers]
+                for t in t_start:
+                    t.start()
+                for t in t_start:
+                    t.join()
+
+                time.sleep(max(0.5, args.duration))
+
+                results: dict[str, Any] = {}
+                def _stop_rec(s: CameraSlotConfig, m: MediaManager) -> None:
+                    res = m.stop_recording()
+                    with lock:
+                        results[s.id] = res
+
+                t_stop = [threading.Thread(target=_stop_rec, args=(s, m)) for s, m in started]
+                for t in t_stop:
+                    t.start()
+                for t in t_stop:
+                    t.join()
+                return _emit({"ok": len(results) > 0, "recordings": results, "errors": errors}, pretty, code=0 if results else 1)
+
+            worker = StreamMjpegWorker(cfg, slot=slot, occurrence=slot_idx)
+            media = MediaManager(cfg, worker, slot=slot, occurrence=slot_idx)
             media.start_recording(with_audio=not args.no_audio, label=args.label)
             time.sleep(max(0.5, args.duration))
             res = media.stop_recording()
-            return _emit({"ok": True, "recording": res}, pretty)
+            return _emit({"ok": True, "camera_id": slot.id, "recording": res}, pretty)
 
         return _emit({"ok": False, "error": f"Unknown command: {args.command}"}, pretty, code=2)
     except (UVCError, RuntimeError, ValueError) as exc:

@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-12-24
+
+### Added
+- **Multi-camera / dual identical OBSBOT support**:
+  - Automatic multi-camera discovery (`CameraSlotConfig`, `CameraUnit`) with per-camera MJPEG streams (`/stream/<cam_id>.mjpg`), independent PTZ/AI/UVC controls, independent snapshots/recordings, and synchronized dual MP4 recording (`/api/record/start-all`, `/api/record/stop-all`, ~14 ms sync skew).
+  - Direct `libusb_get_device_list()` enumeration by USB `(bus, address)` and macOS CoreMediaIO `uniqueID` / Linux `v4l2` busnum hardware correlation so identical cameras never collide or swap video/control bindings.
+  - Multi-view Web UI (`index.html`) supporting **Split (2-up)**, **PiP**, and **Single** layouts, click/`1`/`2` focus switching, per-camera audio binding (including mute), LED identify blink, hardware USB auto-alignment, and media library folder open/delete.
+  - Multi-camera CLI (`obsbotctl.py --cam <id>`, `cameras` subcommand, `rec --all`, and flexible `--cam` flag placement).
+- **Cross-platform capture abstraction** (`obsbot_console/platform_media.py`): supports macOS (`avfoundation` with `-pixel_format nv12` and `uniqueID`), Linux (`v4l2` + `alsa`/`pulse`), and Windows (`dshow`).
+- **Performance & QA documentation**: added `docs/TEST_PLAN.md` and `docs/BENCHMARK_REPORT.md`.
+
+### Fixed
+- Prevented dual-camera same-name AVFoundation process index collision and NV12/UYVY422 stride corruption (split/scanline distortion) by binding `ffmpeg` to macOS hardware `uniqueID` with `-pixel_format nv12` (also cutting high-fps preview CPU usage by ~44-45%).
+- Serialized `StreamMjpegWorker` lifecycle with generation tracking and watchdog fix to prevent orphaned `ffmpeg` processes and browser HTTP/1.1 connection exhaustion.
+- Eliminated `SIGTERM` signal-handler shutdown deadlock and parallelized multi-camera shutdown.
+- Made `save_config()` / `save_presets()` thread-safe under concurrent writes, added non-reentrant lock for `identify_blink()`, guarded frontend async sidebar updates against camera-switch races, and improved `set_ai_mode()` hardware readback settle logic.
+
 ## [0.1.0] - 2026-12-22
 
 ### Added

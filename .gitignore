@@ -7,3 +7,4 @@ presets.local.json
 captures/*.jpg
 recordings/*.mp4
 *.egg-info/
+.DS_Store

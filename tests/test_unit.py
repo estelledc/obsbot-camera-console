@@ -8,7 +8,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from obsbot_console.config import ConsoleConfig, load_presets, save_presets
+from obsbot_console.config import CameraSlotConfig, ConsoleConfig, load_config, load_presets, save_config, save_presets
 from obsbot_console.uvc import arcsec_to_deg, clamp, deg_to_arcsec
 from obsbot_console.xu import crc16_usb, decode_response, encode_frame, encode_short
 
@@ -83,6 +83,153 @@ class TestUnit(unittest.TestCase):
         with media._lock:
             rst = media.recording_status()
             self.assertFalse(rst["recording"])
+
+    def test_dual_camera_config_and_device_resolution(self) -> None:
+        from obsbot_console.worker import StreamMjpegWorker, resolve_device_index
+
+        devs = [
+            {"index": 0, "name": "OBSBOT Tiny SE StreamCamera"},
+            {"index": 1, "name": "OBSBOT Tiny SE StreamCamera"},
+            {"index": 2, "name": "Capture screen 0"},
+        ]
+        self.assertEqual(resolve_device_index(devs, "OBSBOT Tiny SE StreamCamera", occurrence=0), 0)
+        self.assertEqual(resolve_device_index(devs, "OBSBOT Tiny SE StreamCamera", occurrence=1), 1)
+        self.assertEqual(resolve_device_index(devs, "OBSBOT Tiny SE StreamCamera", preferred_index=1, occurrence=0), 1)
+
+        tmp_cfg = ROOT / "tests" / "_tmp_config.json"
+        try:
+            cfg = ConsoleConfig(
+                view_mode="pip",
+                cameras=[
+                    CameraSlotConfig(id="cam1", label="Left", video_index=0, audio_index=1, usb_bus=1, usb_address=1, quality="720p30"),
+                    CameraSlotConfig(id="cam2", label="Right", video_index=1, audio_index=2, usb_bus=3, usb_address=1, quality="1080p30"),
+                ],
+            )
+            save_config(cfg, tmp_cfg)
+            loaded = load_config(tmp_cfg)
+            self.assertEqual(loaded.view_mode, "pip")
+            self.assertEqual(len(loaded.cameras), 2)
+            self.assertEqual(loaded.cameras[0].label, "Left")
+            self.assertEqual(loaded.cameras[1].usb_bus, 3)
+            self.assertEqual(loaded.cameras[1].quality, "1080p30")
+
+            w2 = StreamMjpegWorker(loaded, slot=loaded.cameras[1], occurrence=1)
+            st2 = w2.status()
+            self.assertEqual(st2["camera_id"], "cam2")
+            self.assertEqual(st2["quality"], "1080p30")
+        finally:
+            if tmp_cfg.exists():
+                tmp_cfg.unlink()
+
+    def test_cross_platform_capture_helpers(self) -> None:
+        from obsbot_console.platform_media import (
+            build_ffmpeg_input_args,
+            detect_capture_backend,
+            parse_arecord_output,
+            parse_avfoundation_output,
+            parse_dshow_output,
+            parse_macos_camera_usb_info,
+        )
+
+        sp_json = json.dumps({
+            "SPCameraDataType": [
+                {"_name": "OBSBOT Tiny SE StreamCamera", "spcamera_unique-id": "0x11000003564feff"},
+                {"_name": "OBSBOT Tiny SE StreamCamera", "spcamera_unique-id": "0x31000003564feff"},
+                {"_name": "iPhone", "spcamera_unique-id": "4537FFCF-1B90-483A-AFDA-A4AA00000001"},
+            ]
+        })
+        sp_parsed = parse_macos_camera_usb_info(sp_json)
+        self.assertEqual([c["usb_bus"] for c in sp_parsed], [1, 3, None])
+
+        self.assertEqual(detect_capture_backend("darwin"), "avfoundation")
+        self.assertEqual(detect_capture_backend("linux"), "v4l2")
+        self.assertEqual(detect_capture_backend("win32"), "dshow")
+
+        av_text = (
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n"
+            "[AVFoundation indev @ 0x1] [0] OBSBOT Tiny SE StreamCamera\n"
+            "[AVFoundation indev @ 0x1] AVFoundation audio devices:\n"
+            "[AVFoundation indev @ 0x1] [1] OBSBOT Tiny SE Microphone\n"
+        )
+        av = parse_avfoundation_output(av_text)
+        self.assertEqual(av["video"][0]["device_id"], "0")
+        self.assertEqual(av["audio"][0]["index"], 1)
+
+        dshow_text = (
+            '[dshow @ 0x1] "OBSBOT Tiny SE StreamCamera" (video)\n'
+            '[dshow @ 0x1]   Alternative name "@device_pnp_..."\n'
+            '[dshow @ 0x1] "OBSBOT Tiny SE Microphone" (audio)\n'
+        )
+        ds = parse_dshow_output(dshow_text)
+        self.assertEqual(ds["video"][0]["name"], "OBSBOT Tiny SE StreamCamera")
+        self.assertEqual(ds["audio"][0]["name"], "OBSBOT Tiny SE Microphone")
+
+        alsa_text = "card 2: SE [OBSBOT Tiny SE], device 0: USB Audio [USB Audio]\n"
+        alsa = parse_arecord_output(alsa_text)
+        self.assertEqual(alsa[0]["device_id"], "hw:2,0")
+
+        v_mac = {"index": 0, "name": "OBSBOT", "device_id": "0"}
+        a_mac = {"index": 1, "name": "OBSBOT Mic", "device_id": "1"}
+        self.assertEqual(
+            build_ffmpeg_input_args("avfoundation", v_mac, a_mac, 1280, 720, 30),
+            ["-f", "avfoundation", "-pixel_format", "nv12", "-framerate", "30", "-video_size", "1280x720", "-i", "0:1"],
+        )
+        v_lin = {"index": 0, "name": "OBSBOT", "device_id": "/dev/video0"}
+        a_lin = {"index": 0, "name": "OBSBOT Mic", "device_id": "hw:2,0"}
+        self.assertEqual(
+            build_ffmpeg_input_args("v4l2", v_lin, a_lin, 1280, 720, 30),
+            ["-f", "v4l2", "-framerate", "30", "-video_size", "1280x720", "-i", "/dev/video0", "-f", "alsa", "-i", "hw:2,0"],
+        )
+        v_win = {"index": 0, "name": "OBSBOT Cam", "device_id": "OBSBOT Cam"}
+        a_win = {"index": 0, "name": "OBSBOT Mic", "device_id": "OBSBOT Mic"}
+        self.assertEqual(
+            build_ffmpeg_input_args("dshow", v_win, a_win, 1280, 720, 30),
+            ["-f", "dshow", "-framerate", "30", "-video_size", "1280x720", "-i", "video=OBSBOT Cam:audio=OBSBOT Mic"],
+        )
+
+    def test_cli_camera_selection(self) -> None:
+        from obsbot_console.cli import _hoist_global_flags, _select_slot
+
+        slots = [
+            CameraSlotConfig(id="cam1", label="Front"),
+            CameraSlotConfig(id="cam2", label="Desk"),
+        ]
+        self.assertEqual(_select_slot(slots, None)[1].id, "cam1")
+        self.assertEqual(_select_slot(slots, "cam2")[1].id, "cam2")
+        self.assertEqual(_select_slot(slots, "2")[1].id, "cam2")
+        self.assertEqual(_select_slot(slots, "desk")[1].id, "cam2")
+        with self.assertRaises(ValueError):
+            _select_slot(slots, "cam9")
+        self.assertEqual(_hoist_global_flags(["ptz", "get", "--cam", "cam2", "--pretty"]), ["--cam", "cam2", "--pretty", "ptz", "get"])
+        self.assertEqual(_hoist_global_flags(["status", "--cam=2"]), ["--cam=2", "status"])
+
+    def test_concurrent_save_config_and_non_obsbot_guard(self) -> None:
+        import threading
+        from obsbot_console.uvc import OBSBOTUVCController, UVCError
+
+        ctrl = OBSBOTUVCController(usb_bus=-1, usb_address=-1)
+        with self.assertRaises(UVCError):
+            ctrl._ensure_handle()
+
+        tmp_cfg = ROOT / "tests" / "_tmp_concurrent_cfg.json"
+        errs: list[Exception] = []
+        try:
+            def _writer(i: int) -> None:
+                try:
+                    save_config(ConsoleConfig(listen_port=8766 + (i % 2)), tmp_cfg)
+                except Exception as exc:
+                    errs.append(exc)
+
+            threads = [threading.Thread(target=_writer, args=(i,)) for i in range(16)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errs, [])
+            self.assertTrue(tmp_cfg.exists())
+        finally:
+            if tmp_cfg.exists():
+                tmp_cfg.unlink()
 
 
 if __name__ == "__main__":

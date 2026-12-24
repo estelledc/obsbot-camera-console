@@ -6,9 +6,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+_FILE_LOCK = threading.Lock()
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.local.json"
@@ -46,7 +50,14 @@ def find_libusb() -> str | None:
         "/usr/lib/x86_64-linux-gnu/libusb-1.0.so.0",
         "/usr/lib/aarch64-linux-gnu/libusb-1.0.so.0",
         "/usr/lib/libusb-1.0.so",
+        "/usr/lib64/libusb-1.0.so.0",
     ]
+    if sys.platform.startswith("win"):
+        candidates = [
+            str(PROJECT_ROOT / "libusb-1.0.dll"),
+            r"C:\Windows\System32\libusb-1.0.dll",
+            r"C:\msys64\mingw64\bin\libusb-1.0.dll",
+        ] + candidates
     for p in candidates:
         if Path(p).exists():
             return p
@@ -54,6 +65,8 @@ def find_libusb() -> str | None:
 
 
 def _ffmpeg_lists_external(ffmpeg_bin: str) -> bool:
+    if not sys.platform.startswith("darwin"):
+        return True
     try:
         proc = subprocess.run(
             [ffmpeg_bin, "-f", "avfoundation", "-list_devices", "true", "-i", ""],
@@ -80,17 +93,43 @@ def find_ffmpeg() -> str:
         "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
         "/opt/homebrew/bin/ffmpeg",
         "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
     ]
     which_ff = shutil.which("ffmpeg")
     if which_ff and which_ff not in candidates:
         candidates.append(which_ff)
     existing = [p for p in candidates if Path(p).exists()]
-    for p in existing:
-        if _ffmpeg_lists_external(p):
-            _FFMPEG_CACHE = p
-            return p
+    if sys.platform.startswith("darwin"):
+        for p in existing:
+            if _ffmpeg_lists_external(p):
+                _FFMPEG_CACHE = p
+                return p
     _FFMPEG_CACHE = existing[0] if existing else "ffmpeg"
     return _FFMPEG_CACHE
+
+
+@dataclass
+class CameraSlotConfig:
+    id: str = "cam1"
+    label: str = "CAM 1"
+    vid: int = OBSBOT_VID
+    pid: int = 0xFEFF
+    video_index: int | None = None
+    video_device_id: str = ""
+    audio_index: int | None = None
+    video_device_name: str = "OBSBOT Tiny SE StreamCamera"
+    audio_device_name: str = "OBSBOT Tiny SE Microphone"
+    usb_bus: int | None = None
+    usb_address: int | None = None
+    usb_serial: str = ""
+    quality: str = "720p30"
+    mjpeg_quality: int = 4
+
+    def quality_spec(self) -> dict[str, Any]:
+        return QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS["720p30"])
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -108,6 +147,8 @@ class ConsoleConfig:
     libusb_path: str = ""
     captures_dir: str = str(DEFAULT_CAPTURES_DIR)
     recordings_dir: str = str(DEFAULT_RECORDINGS_DIR)
+    view_mode: str = "split"
+    cameras: list[CameraSlotConfig] = field(default_factory=list)
 
     def resolved_ffmpeg(self) -> str:
         return self.ffmpeg_bin or find_ffmpeg()
@@ -129,7 +170,18 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> ConsoleConfig:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 for k, v in raw.items():
-                    if hasattr(cfg, k) and v is not None:
+                    if k == "cameras" and isinstance(v, list):
+                        slots: list[CameraSlotConfig] = []
+                        for idx, item in enumerate(v):
+                            if not isinstance(item, dict):
+                                continue
+                            slot = CameraSlotConfig(id=f"cam{idx + 1}", label=f"CAM {idx + 1}")
+                            for sk, sv in item.items():
+                                if hasattr(slot, sk):
+                                    setattr(slot, sk, sv)
+                            slots.append(slot)
+                        cfg.cameras = slots
+                    elif hasattr(cfg, k) and v is not None:
                         setattr(cfg, k, v)
         except Exception:
             pass
@@ -150,10 +202,12 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> ConsoleConfig:
 
 
 def save_config(cfg: ConsoleConfig, path: Path = DEFAULT_CONFIG_PATH) -> None:
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    payload = json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False) + "\n"
+    with _FILE_LOCK:
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(payload, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
 
 
 def load_presets(path: Path = DEFAULT_PRESETS_PATH) -> dict[str, dict[str, Any]]:
@@ -167,6 +221,8 @@ def load_presets(path: Path = DEFAULT_PRESETS_PATH) -> dict[str, dict[str, Any]]
 
 
 def save_presets(presets: dict[str, dict[str, Any]], path: Path = DEFAULT_PRESETS_PATH) -> None:
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(presets, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    payload = json.dumps(presets, indent=2, ensure_ascii=False) + "\n"
+    with _FILE_LOCK:
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(path)
