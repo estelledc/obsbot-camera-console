@@ -248,6 +248,41 @@ def resolve_device(
     return None
 
 
+def ensure_macos_capture_helper() -> str | None:
+    """Compile (if needed) and return path to the native macOS AVFoundation uniqueID capture binary."""
+    if not sys.platform.startswith("darwin"):
+        return None
+    pkg_dir = Path(__file__).resolve().parent
+    src = pkg_dir / "macos_capture.swift"
+    bin_path = pkg_dir / "_macos_capture"
+    if not src.exists():
+        return None
+    if bin_path.exists() and bin_path.stat().st_mtime >= src.stat().st_mtime:
+        return str(bin_path)
+    swiftc = shutil.which("swiftc")
+    if not swiftc:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                swiftc, "-O",
+                "-framework", "AVFoundation",
+                "-framework", "CoreImage",
+                "-framework", "CoreMedia",
+                "-framework", "CoreVideo",
+                str(src), "-o", str(bin_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode == 0 and bin_path.exists():
+            return str(bin_path)
+    except Exception:
+        pass
+    return None
+
+
 def build_ffmpeg_input_args(
     backend: str,
     video_dev: dict[str, Any],
@@ -257,8 +292,11 @@ def build_ffmpeg_input_args(
     fps: int,
 ) -> list[str]:
     """Build platform-specific ffmpeg input arguments for preview or recording."""
-    v_id = str(video_dev.get("device_id", video_dev["index"]))
-    a_id = str(audio_dev.get("device_id", audio_dev["index"])) if audio_dev is not None else None
+    # Note: ffmpeg avfoundation parses input with atoi(), so always pass numeric index (never hex uniqueID).
+    v_id = str(video_dev["index"]) if backend == "avfoundation" else str(video_dev.get("device_id", video_dev["index"]))
+    a_id = str(audio_dev["index"]) if (audio_dev is not None and backend == "avfoundation") else (
+        str(audio_dev.get("device_id", audio_dev["index"])) if audio_dev is not None else None
+    )
 
     if backend == "avfoundation":
         inp = f"{v_id}:{a_id}" if a_id is not None else f"{v_id}:none"

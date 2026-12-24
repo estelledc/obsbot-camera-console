@@ -12,7 +12,13 @@ from pathlib import Path
 from typing import Any
 
 from .config import CameraSlotConfig, ConsoleConfig
-from .platform_media import build_ffmpeg_input_args, detect_capture_backend, list_capture_devices, resolve_device
+from .platform_media import (
+    build_ffmpeg_input_args,
+    detect_capture_backend,
+    ensure_macos_capture_helper,
+    list_capture_devices,
+    resolve_device,
+)
 from .worker import StreamMjpegWorker
 
 
@@ -36,6 +42,7 @@ class MediaManager:
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._rec_proc: subprocess.Popen[bytes] | None = None
+        self._rec_cap_proc: subprocess.Popen[bytes] | None = None
         self._rec_path: Path | None = None
         self._rec_start_ts: float = 0.0
         self._rec_with_audio: bool = True
@@ -185,38 +192,88 @@ class MediaManager:
             else:
                 out_path = self.recordings_dir / f"{ts}_{safe}.mp4"
 
-            input_args = build_ffmpeg_input_args(
-                backend=backend,
-                video_dev=vdev,
-                audio_dev=adev,
-                width=spec["width"],
-                height=spec["height"],
-                fps=spec["fps"],
-            )
-            cmd = [
-                ffmpeg_bin,
-                "-hide_banner",
-                "-loglevel", "warning",
-                *input_args,
-                "-c:v", "libx264",
-                "-preset", "veryfast",
-                "-crf", "20",
-                "-pix_fmt", "yuv420p",
-            ]
-            if adev is not None:
-                cmd += ["-c:a", "aac", "-b:a", "128k"]
-            cmd += [
-                "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
-                str(out_path),
-            ]
-            self._rec_error = None
-            self._rec_stderr_tail = []
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
+            helper = ensure_macos_capture_helper() if (backend == "avfoundation" and vdev.get("unique_id")) else None
+            cap_proc: subprocess.Popen[bytes] | None = None
+            if helper:
+                cap_cmd = [
+                    helper,
+                    "--unique-id", str(vdev["unique_id"]),
+                    "--width", str(spec["width"]),
+                    "--height", str(spec["height"]),
+                    "--fps", str(spec["fps"]),
+                    "--jpeg-quality", "0.90",
+                ]
+                cap_proc = subprocess.Popen(
+                    cap_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+                cmd = [
+                    ffmpeg_bin,
+                    "-hide_banner",
+                    "-loglevel", "warning",
+                    "-use_wallclock_as_timestamps", "1",
+                    "-f", "mjpeg",
+                    "-i", "pipe:0",
+                ]
+                if adev is not None:
+                    cmd += ["-f", "avfoundation", "-i", f":{adev['index']}"]
+                cmd += [
+                    "-c:v", "libx264",
+                    "-preset", "veryfast",
+                    "-crf", "20",
+                    "-pix_fmt", "yuv420p",
+                ]
+                if adev is not None:
+                    cmd += ["-c:a", "aac", "-b:a", "128k"]
+                cmd += [
+                    "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                    str(out_path),
+                ]
+                self._rec_error = None
+                self._rec_stderr_tail = []
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=cap_proc.stdout,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                if cap_proc.stdout:
+                    cap_proc.stdout.close()
+            else:
+                input_args = build_ffmpeg_input_args(
+                    backend=backend,
+                    video_dev=vdev,
+                    audio_dev=adev,
+                    width=spec["width"],
+                    height=spec["height"],
+                    fps=spec["fps"],
+                )
+                cmd = [
+                    ffmpeg_bin,
+                    "-hide_banner",
+                    "-loglevel", "warning",
+                    *input_args,
+                    "-c:v", "libx264",
+                    "-preset", "veryfast",
+                    "-crf", "20",
+                    "-pix_fmt", "yuv420p",
+                ]
+                if adev is not None:
+                    cmd += ["-c:a", "aac", "-b:a", "128k"]
+                cmd += [
+                    "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                    str(out_path),
+                ]
+                self._rec_error = None
+                self._rec_stderr_tail = []
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            self._rec_cap_proc = cap_proc
             self._rec_proc = proc
             self._rec_path = out_path
             self._rec_start_ts = time.time()
@@ -248,14 +305,28 @@ class MediaManager:
 
     def stop_recording(self) -> dict[str, Any]:
         with self._lock:
+            cap_proc = self._rec_cap_proc
             proc = self._rec_proc
             path = self._rec_path
+            self._rec_cap_proc = None
             self._rec_proc = None
+        if cap_proc and cap_proc.poll() is None:
+            try:
+                cap_proc.terminate()
+                cap_proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    cap_proc.kill()
+                    cap_proc.wait(timeout=1.0)
+                except Exception:
+                    pass
         if proc and proc.poll() is None:
             try:
-                if proc.stdin:
+                if proc.stdin and not cap_proc:
                     proc.stdin.write(b"q\n")
                     proc.stdin.flush()
+                else:
+                    proc.terminate()
                 proc.wait(timeout=5.0)
             except Exception:
                 try:
@@ -269,6 +340,8 @@ class MediaManager:
                         pass
         if proc:
             self._close_proc_pipes(proc)
+        if cap_proc:
+            self._close_proc_pipes(cap_proc)
         size = path.stat().st_size if (path and path.exists()) else 0
         return {
             "camera_id": self.camera_id,

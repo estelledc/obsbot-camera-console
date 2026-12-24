@@ -11,6 +11,7 @@ from .config import CameraSlotConfig, ConsoleConfig
 from .platform_media import (
     build_ffmpeg_input_args,
     detect_capture_backend,
+    ensure_macos_capture_helper,
     list_capture_devices,
     resolve_device,
 )
@@ -203,6 +204,20 @@ class StreamMjpegWorker:
     def _build_cmd(self, video_dev: dict[str, Any], backend: str | None = None) -> list[str]:
         spec = self._quality_spec()
         be = backend or detect_capture_backend()
+        # On macOS, prefer native AVCaptureDevice(uniqueID:) helper so identical-name cameras
+        # never collide due to ffmpeg avfoundation's unstable index ordering / atoi("0x...") == 0 bug.
+        if be == "avfoundation" and video_dev.get("unique_id"):
+            helper = ensure_macos_capture_helper()
+            if helper:
+                jq = max(0.45, min(0.95, 1.0 - self._mjpeg_quality() * 0.04))
+                return [
+                    helper,
+                    "--unique-id", str(video_dev["unique_id"]),
+                    "--width", str(spec["width"]),
+                    "--height", str(spec["height"]),
+                    "--fps", str(spec["fps"]),
+                    "--jpeg-quality", f"{jq:.2f}",
+                ]
         input_args = build_ffmpeg_input_args(
             backend=be,
             video_dev=video_dev,
