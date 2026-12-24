@@ -768,7 +768,10 @@ function populateDeviceSelects() {
     if (selV) {
       const curVal = cameraMap[camId]?.slot?.video_index;
       const html = vids.length
-        ? vids.map(d => `<option value="${d.index}">[${d.index}] ${d.name}</option>`).join("")
+        ? vids.map(d => {
+            const busTag = d.usb_bus != null ? ` (USB ${d.usb_bus})` : "";
+            return `<option value="${d.index}">[${d.index}] ${escHtml(d.name)}${busTag}</option>`;
+          }).join("")
         : `<option value="">未检测到视频源</option>`;
       if (selV.dataset.rendered !== html) {
         selV.innerHTML = html;

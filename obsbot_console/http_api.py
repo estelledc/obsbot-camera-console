@@ -585,30 +585,51 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     if "video_index" in body and body["video_index"] is not None:
                         new_vidx = int(body["video_index"])
                         if cam.slot.video_index != new_vidx:
-                            cam.slot.video_index = new_vidx
-                            need_restart = True
-                            # Auto-sync USB controller handle to match the newly bound physical video device
-                            try:
-                                devs = list_capture_devices(self.st.cfg.resolved_ffmpeg())
-                                vdev = next((d for d in devs.get("video", []) if d["index"] == new_vidx), None)
-                                cam.slot.video_device_id = str(vdev.get("device_id") or "") if vdev else ""
-                                if vdev and vdev.get("usb_bus") is not None:
-                                    usb_devs = enumerate_obsbot_usb_devices(self.st.cfg.resolved_libusb(), self.st.cfg.vid)
-                                    ud = next((u for u in usb_devs if u["usb_bus"] == vdev["usb_bus"]), None)
-                                    if ud:
-                                        cam.slot.usb_bus = ud["usb_bus"]
-                                        cam.slot.usb_address = ud["usb_address"]
+                            # Never allow two camera slots to open the same physical video device simultaneously
+                            # (causes macOS CoreMediaIO stride corruption when resolutions differ).
+                            # If another slot owns new_vidx, atomically swap video + USB bindings between them.
+                            other = next(
+                                (c for c in self.st.ordered_cameras() if c.slot.id != cam.slot.id and c.slot.video_index == new_vidx),
+                                None,
+                            )
+                            if other is not None:
+                                cam.slot.video_index, other.slot.video_index = other.slot.video_index, cam.slot.video_index
+                                cam.slot.video_device_id, other.slot.video_device_id = other.slot.video_device_id, cam.slot.video_device_id
+                                cam.slot.usb_bus, other.slot.usb_bus = other.slot.usb_bus, cam.slot.usb_bus
+                                cam.slot.usb_address, other.slot.usb_address = other.slot.usb_address, cam.slot.usb_address
+                                cam.slot.usb_serial, other.slot.usb_serial = other.slot.usb_serial, cam.slot.usb_serial
+                                cam.uvc.rebind_usb(cam.slot.usb_bus, cam.slot.usb_address)
+                                other.uvc.rebind_usb(other.slot.usb_bus, other.slot.usb_address)
+                                cam.xu._sys_cache = None
+                                other.xu._sys_cache = None
+                                need_restart = True
+                                if other.worker.status()["running"]:
+                                    other.worker.restart()
+                            else:
+                                cam.slot.video_index = new_vidx
+                                need_restart = True
+                                # Auto-sync USB controller handle to match the newly bound physical video device
+                                try:
+                                    devs = list_capture_devices(self.st.cfg.resolved_ffmpeg())
+                                    vdev = next((d for d in devs.get("video", []) if d["index"] == new_vidx), None)
+                                    cam.slot.video_device_id = str(vdev.get("device_id") or "") if vdev else ""
+                                    if vdev and vdev.get("usb_bus") is not None:
+                                        usb_devs = enumerate_obsbot_usb_devices(self.st.cfg.resolved_libusb(), self.st.cfg.vid)
+                                        ud = next((u for u in usb_devs if u["usb_bus"] == vdev["usb_bus"]), None)
+                                        if ud:
+                                            cam.slot.usb_bus = ud["usb_bus"]
+                                            cam.slot.usb_address = ud["usb_address"]
+                                            cam.slot.usb_serial = ""
+                                            cam.uvc.rebind_usb(ud["usb_bus"], ud["usb_address"])
+                                            cam.xu._sys_cache = None
+                                    else:
+                                        cam.slot.usb_bus = -1
+                                        cam.slot.usb_address = -1
                                         cam.slot.usb_serial = ""
-                                        cam.uvc.rebind_usb(ud["usb_bus"], ud["usb_address"])
+                                        cam.uvc.rebind_usb(-1, -1)
                                         cam.xu._sys_cache = None
-                                else:
-                                    cam.slot.usb_bus = -1
-                                    cam.slot.usb_address = -1
-                                    cam.slot.usb_serial = ""
-                                    cam.uvc.rebind_usb(-1, -1)
-                                    cam.xu._sys_cache = None
-                            except Exception:
-                                pass
+                                except Exception:
+                                    pass
                     if "audio_index" in body:
                         val = body["audio_index"]
                         cam.slot.audio_index = -1 if val in (None, "", -1, "-1") else int(val)
