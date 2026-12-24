@@ -22,10 +22,15 @@ Control every hardware capability directly over USB via `libusb-1.0` (standard U
   - **On-Board Hardware & Software Presets**: Save/recall all 3 on-board camera preset slots (`0..2`) plus unlimited named software presets.
   - **Image, Lens & Face Optimization**: Hardware HDR, image mirror, Face AE, Face AF, auto/manual focus, auto/manual exposure, gain, backlight compensation, brightness, contrast, saturation, sharpness, hue, white balance, and power-line frequency.
   - **Body & Audio Hardware**: One-click hardware sleep/wake, auto-sleep timer, status LED brightness (`0..3`), noise reduction, auto gain (AGC), mic-during-sleep, pickup distance, and firmware/serial readback.
+- **Multi-Camera & Dual Identical OBSBOT Support**:
+  - Automatic discovery and independent streaming (`/stream/<cam_id>.mjpg`) for 1, 2, or more OBSBOT cameras (even identical models with the same device name).
+  - Hardware-verified video ↔ USB controller binding via macOS CoreMediaIO `uniqueID` (`locationID >> 24`) and Linux `v4l2` `busnum`, preventing same-name camera collisions or swapped PTZ controls.
+  - Web UI supports **Split (2-up)**, **PiP**, and **Single** views, click / `1` / `2` focus switching, per-camera quality & microphone binding (or mute), LED identify blink, and one-click synchronized dual MP4 recording (~14 ms sync skew).
+- **Cross-Platform Capture Abstraction**: Supports macOS (`avfoundation` with `-pixel_format nv12` & `uniqueID`), Linux (`v4l2` + ALSA/PulseAudio), and Windows (`dshow`).
 - **Low-Latency Shared Video Fan-Out & Lossless-Safe Recording**:
-  - Single shared `ffmpeg` (`-fps_mode passthrough`) MJPEG stream supporting up to **1080p 100fps** and **720p 120fps**, with 20s idle auto-stop.
-  - Instant JPEG snapshots from the active stream and power-loss-safe fragmented MP4 recording with built-in OBSBOT microphone and HTTP `Range` browser playback.
-- **Agent-Ready JSON CLI (`obsbotctl`)**: Structured JSON output on stdout and machine-readable self-discovery (`obsbotctl commands`) for scripts and AI agents.
+  - Per-camera shared `ffmpeg` (`-fps_mode passthrough`) MJPEG stream supporting up to **1080p 100fps** and **720p 120fps**, with 20s idle auto-stop.
+  - Instant (~1.4 ms) JPEG snapshots from active streams and power-loss-safe fragmented MP4 recording with independent or synchronized dual recording and HTTP `Range` browser playback.
+- **Agent-Ready Multi-Camera JSON CLI (`obsbotctl`)**: Structured JSON output on stdout, machine-readable self-discovery (`obsbotctl commands`), `cameras` listing, `--cam <id>` targeting, and `rec --all`.
 
 ---
 
@@ -58,18 +63,24 @@ cd obsbot-camera-console
 
 ### Keyboard Shortcuts (Web UI)
 
-- `Arrow Keys` / `WASD`: Step gimbal pan/tilt
+- `1` / `2`: Switch active control camera
+- `Arrow Keys` / `WASD`: Step gimbal pan/tilt on active camera
 - `+` / `-`: Zoom in / out
 - `0`: Hardware center gimbal
-- `Space`: Capture JPEG snapshot
+- `Space`: Capture JPEG snapshot on active camera
 
 ---
 
 ## Agent-Ready JSON CLI (`obsbotctl.py`)
 
 ```bash
-# Self-discovery
+# Self-discovery & multi-camera listing
 ./obsbotctl.py --pretty commands
+./obsbotctl.py --pretty cameras
+
+# Target a specific camera with --cam <id> (works before or after subcommand)
+./obsbotctl.py --pretty --cam cam1 status
+./obsbotctl.py --pretty ptz get --cam 2
 
 # Status & full hardware readback (firmware, AI, HDR, gestures, audio, sleep)
 ./obsbotctl.py --pretty status
@@ -100,16 +111,18 @@ cd obsbot-camera-console
 ./obsbotctl.py --pretty preset save desk --name "Desk View"
 ./obsbotctl.py --pretty preset goto desk
 
-# Snapshot & MP4 recording
-./obsbotctl.py --pretty snap --label test
-./obsbotctl.py --pretty rec --duration 5 --label clip
+# Snapshot & MP4 recording (single or synchronized all-camera recording)
+./obsbotctl.py --pretty snap --cam cam1 --label test
+./obsbotctl.py --pretty rec --cam cam2 --duration 5 --label clip
+./obsbotctl.py --pretty rec --all --duration 5 --label sync
 ```
 
 ---
 
-## Hardware Capabilities & Protocol
+## Hardware Capabilities, Benchmarks & Protocol
 
-See [CAPABILITIES.md](CAPABILITIES.md) for the verified UVC + Extension Unit 2 register map on **OBSBOT Tiny SE** (`3564:feff`).
+- [CAPABILITIES.md](CAPABILITIES.md): Verified UVC + Extension Unit 2 register map on **OBSBOT Tiny SE** (`3564:feff`).
+- [docs/TEST_PLAN.md](docs/TEST_PLAN.md) & [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md): Dual-camera T1–T5 performance, latency, concurrency, and visual QA benchmark results.
 
 ### Environment Variables
 

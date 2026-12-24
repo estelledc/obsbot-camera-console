@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "obsbot-camera-console"
-version = "0.1.0"
-description = "Zero-dependency local web console and agent-ready JSON CLI for OBSBOT USB PTZ cameras (UVC + Extension Unit + ffmpeg)"
+version = "0.2.0"
+description = "Zero-dependency multi-camera local web console and agent-ready JSON CLI for OBSBOT USB PTZ cameras (UVC + Extension Unit + ffmpeg)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
@@ -20,7 +20,10 @@ keywords = [
     "webcam",
     "libusb",
     "ffmpeg",
+    "multi-camera",
     "macos",
+    "linux",
+    "windows",
     "cli",
 ]
 classifiers = [
@@ -30,6 +33,8 @@ classifiers = [
     "Intended Audience :: End Users/Desktop",
     "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
