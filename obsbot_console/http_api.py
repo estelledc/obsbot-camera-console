@@ -593,6 +593,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                                 None,
                             )
                             if other is not None:
+                                cam_was_running = cam.worker.status()["running"]
+                                other_was_running = other.worker.status()["running"]
+                                # Stop BOTH workers BEFORE restarting either so two ffmpeg processes
+                                # never overlap on the same physical camera at conflicting resolutions.
+                                if cam_was_running:
+                                    cam.worker.stop(keep_restarting=True)
+                                if other_was_running:
+                                    other.worker.stop(keep_restarting=True)
                                 cam.slot.video_index, other.slot.video_index = other.slot.video_index, cam.slot.video_index
                                 cam.slot.video_device_id, other.slot.video_device_id = other.slot.video_device_id, cam.slot.video_device_id
                                 cam.slot.usb_bus, other.slot.usb_bus = other.slot.usb_bus, cam.slot.usb_bus
@@ -602,9 +610,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                                 other.uvc.rebind_usb(other.slot.usb_bus, other.slot.usb_address)
                                 cam.xu._sys_cache = None
                                 other.xu._sys_cache = None
-                                need_restart = True
-                                if other.worker.status()["running"]:
-                                    other.worker.restart()
+                                time.sleep(0.25)
+                                if cam_was_running:
+                                    cam.worker.start()
+                                if other_was_running:
+                                    other.worker.start()
+                                need_restart = False
                             else:
                                 cam.slot.video_index = new_vidx
                                 need_restart = True

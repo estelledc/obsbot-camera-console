@@ -168,6 +168,8 @@ class StreamMjpegWorker:
 
     def restart(self) -> None:
         self.stop(keep_restarting=True)
+        # Allow OS camera driver (e.g. macOS CoreMediaIO) to release previous resolution lock cleanly
+        time.sleep(0.25)
         self.start()
 
     def subscribe(self):
