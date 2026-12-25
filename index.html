@@ -443,6 +443,7 @@ let streamEnabled = {};
 let reconnectTimers = {};
 let lastStallReload = {};
 let allPresets = {};
+let vendorCache = {};
 let initialStreamsStarted = false;
 
 const $ = (id) => document.getElementById(id);
@@ -707,14 +708,21 @@ function buildCameraCards() {
       e.stopPropagation();
       selectActiveCam(cam.id);
       const curLabel = cameraMap[cam.id]?.label || cam.id;
-      const isHand = cameraMap[cam.id]?.device?.ai_mode === "hand";
-      const nextMode = isHand ? "off" : "hand";
+      const prevMode = cameraMap[cam.id]?.device?.ai_mode || "off";
+      const nextMode = prevMode === "hand" ? "off" : "hand";
+      syncCameraAiModeUI(cam.id, nextMode);
       try {
         const d = await api("/api/vendor/set", { method: "POST", body: JSON.stringify({ cam: cam.id, ai_mode: nextMode }) });
-        if (cam.id === activeCamId) applyVendorUI(d.vendor);
+        if (d.vendor) {
+          vendorCache[cam.id] = d.vendor;
+          syncCameraAiModeUI(cam.id, d.vendor.ai_mode || nextMode);
+          if (cam.id === activeCamId) applyVendorUI(d.vendor);
+        }
         toast(nextMode === "hand" ? `${curLabel}：已开启手部追踪` : `${curLabel}：已关闭手部追踪`);
-        pollStatus();
-      } catch (err) { toast(`${curLabel} 手部追踪切换失败：` + err.message); }
+      } catch (err) {
+        syncCameraAiModeUI(cam.id, prevMode);
+        toast(`${curLabel} 手部追踪切换失败：` + err.message);
+      }
     };
 
     card.querySelector("[data-role='btnCenter']").onclick = async (e) => {
@@ -919,17 +927,77 @@ window.addEventListener("beforeunload", () => {
   });
 });
 
+function syncHandAllButton() {
+  const allHand = cameras.length > 0 && cameras.every(c => c.device && c.device.ai_mode === "hand");
+  $("btnHandAll").textContent = allHand ? "手部追踪 ✓（全开）" : (cameras.length > 1 ? "双路手部追踪" : "手部追踪");
+  $("btnHandAll").className = allHand ? "feature-btn primary" : "feature-btn";
+}
+
+function syncCameraAiModeUI(camId, aiMode) {
+  const cam = cameraMap[camId];
+  if (cam && cam.device) cam.device.ai_mode = aiMode;
+  if (vendorCache[camId]) vendorCache[camId].ai_mode = aiMode;
+  const card = document.querySelector(`.cam-card[data-cam-id="${camId}"]`);
+  if (card) {
+    const isHand = aiMode === "hand";
+    const btnHand = card.querySelector("[data-role='btnHand']");
+    if (btnHand) {
+      btnHand.textContent = isHand ? "手部追踪 ✓" : "手部追踪";
+      btnHand.className = isHand ? "sm feature-btn primary" : "sm feature-btn";
+    }
+    const hudAi = card.querySelector("[data-role='hudAi']");
+    if (hudAi) {
+      if (aiMode && aiMode !== "off") {
+        hudAi.textContent = "AI: " + (AI_MODE_LABELS[aiMode] || aiMode);
+        hudAi.className = "ai-on";
+        hudAi.style.display = "inline-block";
+      } else {
+        hudAi.style.display = "none";
+      }
+    }
+  }
+  if (camId === activeCamId) {
+    document.querySelectorAll("#aiModeGroup button").forEach(b => {
+      b.className = b.dataset.ai === aiMode ? "primary" : "";
+    });
+  }
+  syncHandAllButton();
+}
+
+function syncPtzUI(camId, ptz) {
+  if (!ptz) return;
+  const cam = cameraMap[camId];
+  if (cam && cam.device) cam.device.ptz = ptz;
+  const card = document.querySelector(`.cam-card[data-cam-id="${camId}"]`);
+  if (card) {
+    const hud = card.querySelector("[data-role='hudPtz']");
+    if (hud) hud.textContent = `PAN ${ptz.pan_deg}° | TILT ${ptz.tilt_deg}° | Z${ptz.zoom}`;
+  }
+  if (camId === activeCamId) updatePtzUI(ptz);
+}
+
 $("btnHandAll").onclick = async () => {
   const allHand = cameras.length > 0 && cameras.every(c => c.device && c.device.ai_mode === "hand");
   const targetMode = allHand ? "off" : "hand";
+  const prevModes = Object.fromEntries(cameras.map(c => [c.id, (c.device && c.device.ai_mode) || "off"]));
+  for (const c of cameras) syncCameraAiModeUI(c.id, targetMode);
   try {
-    await Promise.all(cameras.map(c =>
+    const results = await Promise.all(cameras.map(c =>
       api("/api/vendor/set", { method: "POST", body: JSON.stringify({ cam: c.id, ai_mode: targetMode }) })
     ));
+    results.forEach((d, i) => {
+      const cid = cameras[i]?.id;
+      if (cid && d.vendor) {
+        vendorCache[cid] = d.vendor;
+        syncCameraAiModeUI(cid, d.vendor.ai_mode || targetMode);
+        if (cid === activeCamId) applyVendorUI(d.vendor);
+      }
+    });
     toast(targetMode === "hand" ? "已为全部相机开启手部追踪" : "已关闭全部相机的手部追踪");
-    pollStatus();
-    loadVendor();
-  } catch (e) { toast("批量切换手部追踪失败：" + e.message); }
+  } catch (e) {
+    for (const c of cameras) syncCameraAiModeUI(c.id, prevModes[c.id]);
+    toast("批量切换手部追踪失败：" + e.message);
+  }
 };
 
 $("btnCenterAll").onclick = async () => {
@@ -937,9 +1005,11 @@ $("btnCenterAll").onclick = async () => {
     const results = await Promise.all(cameras.map(c =>
       api("/api/ptz/home/goto", { method: "POST", body: JSON.stringify({ cam: c.id }) })
     ));
+    results.forEach((r, i) => {
+      if (cameras[i] && r.ptz) syncPtzUI(cameras[i].id, r.ptz);
+    });
     const anyCustom = results.some(r => r.used_custom_home);
     toast(anyCustom ? "已将全部相机复位到各自设定的复位点" : "已将全部相机回中并复位变焦");
-    pollStatus();
   } catch (e) { toast("全部复位失败：" + e.message); }
 };
 
@@ -1042,7 +1112,7 @@ async function stepPtz(dpan, dtilt, dzoom = 0) {
       method: "POST",
       body: JSON.stringify({ cam: reqCam, dpan_deg: dpan, dtilt_deg: dtilt, dzoom }),
     });
-    if (reqCam === activeCamId) updatePtzUI(d.ptz);
+    syncPtzUI(reqCam, d.ptz);
   } catch (e) { toast(e.message); }
 }
 
@@ -1053,13 +1123,12 @@ async function gotoHomePtz(camId = activeCamId) {
       method: "POST",
       body: JSON.stringify({ cam: camId }),
     });
-    if (camId === activeCamId) updatePtzUI(d.ptz);
-    if (d.used_custom_home && d.home_ptz) {
-      toast(`${curLabel}：已回到自定义复位点 (${d.home_ptz.pan_deg}°, ${d.home_ptz.tilt_deg}°)`);
+    syncPtzUI(camId, d.ptz);
+    if (d.used_custom_home && d.home) {
+      toast(`${curLabel}：已回到自定义复位点 (${d.home.pan_deg}°, ${d.home.tilt_deg}°)`);
     } else {
       toast(`${curLabel}：已回中并复位变焦`);
     }
-    pollStatus();
   } catch (e) { toast(`${curLabel} 复位失败：` + e.message); }
 }
 
@@ -1070,7 +1139,7 @@ async function centerPtz(resetZoom = false) {
       method: "POST",
       body: JSON.stringify({ cam: reqCam, reset_zoom: resetZoom }),
     });
-    if (reqCam === activeCamId) updatePtzUI(d.ptz);
+    syncPtzUI(reqCam, d.ptz);
     toast(resetZoom ? "已回中并重置变焦" : "已回中");
   } catch (e) { toast(e.message); }
 }
@@ -1079,21 +1148,21 @@ $("slPan").onchange = async () => {
   const reqCam = activeCamId;
   try {
     const d = await api("/api/ptz/move", { method: "POST", body: JSON.stringify({ cam: reqCam, pan_deg: Number($("slPan").value) }) });
-    if (reqCam === activeCamId) updatePtzUI(d.ptz);
+    syncPtzUI(reqCam, d.ptz);
   } catch (e) { toast("云台移动失败：" + e.message); }
 };
 $("slTilt").onchange = async () => {
   const reqCam = activeCamId;
   try {
     const d = await api("/api/ptz/move", { method: "POST", body: JSON.stringify({ cam: reqCam, tilt_deg: Number($("slTilt").value) }) });
-    if (reqCam === activeCamId) updatePtzUI(d.ptz);
+    syncPtzUI(reqCam, d.ptz);
   } catch (e) { toast("云台移动失败：" + e.message); }
 };
 $("slZoom").onchange = async () => {
   const reqCam = activeCamId;
   try {
     const d = await api("/api/ptz/move", { method: "POST", body: JSON.stringify({ cam: reqCam, zoom: Number($("slZoom").value) }) });
-    if (reqCam === activeCamId) updatePtzUI(d.ptz);
+    syncPtzUI(reqCam, d.ptz);
   } catch (e) { toast("变焦失败：" + e.message); }
 };
 $("slZoomF").oninput = () => { $("valZoomF").textContent = Number($("slZoomF").value).toFixed(1) + "x"; };
@@ -1106,9 +1175,17 @@ const AI_MODE_LABELS = { off: "关闭", human: "人像追踪", group: "群组多
 async function setVendor(payload) {
   const reqCam = activeCamId;
   const camLabel = cameraMap[reqCam]?.label || reqCam;
+  const prevAi = cameraMap[reqCam]?.device?.ai_mode || "off";
+  if ("ai_mode" in payload) {
+    syncCameraAiModeUI(reqCam, payload.ai_mode);
+  }
   try {
     const d = await api("/api/vendor/set", { method: "POST", body: JSON.stringify({ cam: reqCam, ...payload }) });
-    if (reqCam === activeCamId) applyVendorUI(d.vendor);
+    if (d.vendor) {
+      vendorCache[reqCam] = d.vendor;
+      if (d.vendor.ai_mode) syncCameraAiModeUI(reqCam, d.vendor.ai_mode);
+      if (reqCam === activeCamId) applyVendorUI(d.vendor);
+    }
     if ("ai_mode" in payload) {
       const actual = d.vendor?.ai_mode || payload.ai_mode;
       toast(`${camLabel}：AI 模式已切换为 ${AI_MODE_LABELS[actual] || actual}`);
@@ -1117,7 +1194,10 @@ async function setVendor(payload) {
     } else if ("mirror" in payload) {
       toast(`${camLabel}：画面镜像已${payload.mirror ? "开启" : "关闭"}`);
     }
-  } catch (e) { toast(`${camLabel} 硬件指令失败：` + e.message); }
+  } catch (e) {
+    if ("ai_mode" in payload) syncCameraAiModeUI(reqCam, prevAi);
+    toast(`${camLabel} 硬件指令失败：` + e.message);
+  }
 }
 
 function applyVendorUI(v) {
@@ -1186,10 +1266,15 @@ async function recallHwPreset(slot) {
 
 async function loadVendor() {
   const reqCam = activeCamId;
+  if (vendorCache[reqCam]) {
+    applyVendorUI(vendorCache[reqCam]);
+  }
   try {
     const d = await api("/api/vendor/status" + camQuery(reqCam));
+    if (d.vendor) vendorCache[reqCam] = d.vendor;
     if (reqCam !== activeCamId) return;
     applyVendorUI(d.vendor);
+    if (d.vendor && d.vendor.ai_mode) syncCameraAiModeUI(reqCam, d.vendor.ai_mode);
     renderHwPresets(d.hw_presets);
   } catch (_) {}
 }
@@ -1382,9 +1467,8 @@ async function loadDevices() {
 }
 
 let polling = false;
-let lastDeviceSig = "";
 async function pollStatus() {
-  if (polling) return;
+  if (polling || document.hidden) return;
   polling = true;
   try {
     const d = await api("/api/status");
@@ -1398,11 +1482,6 @@ async function pollStatus() {
     if (d.view_mode && !initialStreamsStarted) {
       viewMode = d.view_mode;
     }
-    const devSig = cameras.map(c => `${c.id}:${c.slot.video_device_id}:${c.device.connected}`).join("|");
-    if (devSig !== lastDeviceSig) {
-      lastDeviceSig = devSig;
-      loadDevices();
-    }
     buildCameraCards();
     for (const c of cameras) {
       updateCameraCardUI(c);
@@ -1411,20 +1490,21 @@ async function pollStatus() {
         setCamStreamUI(c.id, true, true);
       }
     }
-    populateDeviceSelects();
 
     const anyRec = cameras.some(c => c.recording && c.recording.recording);
     $("btnRecAll").textContent = anyRec ? "全部停录" : (cameras.length > 1 ? "双路同录" : "开始录像");
     $("btnRecAll").className = anyRec ? "danger" : "";
 
-    const allHand = cameras.length > 0 && cameras.every(c => c.device && c.device.ai_mode === "hand");
-    $("btnHandAll").textContent = allHand ? "手部追踪 ✓（全开）" : (cameras.length > 1 ? "双路手部追踪" : "手部追踪");
-    $("btnHandAll").className = allHand ? "feature-btn primary" : "feature-btn";
+    syncHandAllButton();
 
     const active = cameraMap[activeCamId];
     if (active) {
       updatePtzUI(active.device && active.device.ptz);
-      updateSleepHint(active);
+      if (active.device && active.device.ai_mode) {
+        document.querySelectorAll("#aiModeGroup button").forEach(b => {
+          b.className = b.dataset.ai === active.device.ai_mode ? "primary" : "";
+        });
+      }
     }
 
     if (!initialStreamsStarted && cameras.length) {
@@ -1470,10 +1550,12 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-loadDevices();
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) pollStatus();
+});
 loadPresets();
 pollStatus();
-setInterval(pollStatus, 2500);
+setInterval(pollStatus, 1500);
 </script>
 </body>
 </html>

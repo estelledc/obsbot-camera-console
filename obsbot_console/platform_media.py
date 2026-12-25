@@ -8,8 +8,14 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
+
+_DEVICES_CACHE_LOCK = threading.Lock()
+_DEVICES_CACHE: tuple[float, str, dict[str, Any]] | None = None
+_DEVICES_CACHE_TTL = 3.0
 
 
 def detect_capture_backend(platform_name: str | None = None) -> str:
@@ -195,9 +201,20 @@ def _enrich_avfoundation_with_usb_bus(video_devices: list[dict[str, Any]]) -> No
                 vd["device_id"] = matches[occ]["unique_id"]
 
 
-def list_capture_devices(ffmpeg_bin: str, backend: str | None = None) -> dict[str, Any]:
-    """List video and audio capture devices using the active OS backend."""
+def list_capture_devices(ffmpeg_bin: str, backend: str | None = None, force: bool = False) -> dict[str, Any]:
+    """List video and audio capture devices using the active OS backend (short TTL cache)."""
+    global _DEVICES_CACHE
     be = backend or detect_capture_backend()
+    now = time.monotonic()
+    if not force:
+        with _DEVICES_CACHE_LOCK:
+            if _DEVICES_CACHE and _DEVICES_CACHE[1] == be and (now - _DEVICES_CACHE[0]) < _DEVICES_CACHE_TTL:
+                cached = _DEVICES_CACHE[2]
+                return {
+                    "backend": cached["backend"],
+                    "video": [dict(d) for d in cached["video"]],
+                    "audio": [dict(d) for d in cached["audio"]],
+                }
     if be == "avfoundation":
         proc = subprocess.run(
             [ffmpeg_bin, "-f", "avfoundation", "-list_devices", "true", "-i", ""],
@@ -207,9 +224,8 @@ def list_capture_devices(ffmpeg_bin: str, backend: str | None = None) -> dict[st
         )
         parsed = parse_avfoundation_output(proc.stderr)
         _enrich_avfoundation_with_usb_bus(parsed["video"])
-        return {"backend": be, "video": parsed["video"], "audio": parsed["audio"]}
-
-    if be == "dshow":
+        res = {"backend": be, "video": parsed["video"], "audio": parsed["audio"]}
+    elif be == "dshow":
         proc = subprocess.run(
             [ffmpeg_bin, "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
             capture_output=True,
@@ -217,10 +233,17 @@ def list_capture_devices(ffmpeg_bin: str, backend: str | None = None) -> dict[st
             timeout=5,
         )
         parsed = parse_dshow_output(proc.stderr)
-        return {"backend": be, "video": parsed["video"], "audio": parsed["audio"]}
-
-    parsed = _list_v4l2_devices()
-    return {"backend": "v4l2", "video": parsed["video"], "audio": parsed["audio"]}
+        res = {"backend": be, "video": parsed["video"], "audio": parsed["audio"]}
+    else:
+        parsed = _list_v4l2_devices()
+        res = {"backend": "v4l2", "video": parsed["video"], "audio": parsed["audio"]}
+    with _DEVICES_CACHE_LOCK:
+        _DEVICES_CACHE = (time.monotonic(), be, res)
+    return {
+        "backend": res["backend"],
+        "video": [dict(d) for d in res["video"]],
+        "audio": [dict(d) for d in res["audio"]],
+    }
 
 
 def resolve_device(

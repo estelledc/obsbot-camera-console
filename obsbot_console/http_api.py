@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -10,6 +11,7 @@ import mimetypes
 import os
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -37,10 +39,10 @@ from .worker import StreamMjpegWorker
 from .xu import OBSBOTVendorController
 
 
-def discover_camera_slots(cfg: ConsoleConfig) -> list[CameraSlotConfig]:
+def discover_camera_slots(cfg: ConsoleConfig, force: bool = False) -> list[CameraSlotConfig]:
     """Merge saved camera slots with live capture and USB devices (shared by HTTP API and CLI)."""
     try:
-        cap_devs = list_capture_devices(cfg.resolved_ffmpeg())
+        cap_devs = list_capture_devices(cfg.resolved_ffmpeg(), force=force)
     except Exception:
         cap_devs = {"backend": detect_capture_backend(), "video": [], "audio": []}
     try:
@@ -272,6 +274,7 @@ class ConsoleState:
         self.shutting_down = False
         self._shutdown_lock = threading.Lock()
         self._state_lock = threading.RLock()
+        self._status_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="obsbot-status")
         self._last_usb_sig: tuple[tuple[int, int, int, int], ...] = ()
         self._init_cameras()
         self._start_hotplug_monitor()
@@ -308,7 +311,7 @@ class ConsoleState:
     def reconcile_cameras(self) -> list[dict[str, Any]]:
         """Re-scan capture & USB devices and hot-bind newly plugged or moved cameras without restart."""
         with self._state_lock:
-            new_slots = discover_camera_slots(self.cfg)
+            new_slots = discover_camera_slots(self.cfg, force=True)
             self._last_usb_sig = self._usb_signature()
             changed_any = False
             for idx, slot in enumerate(new_slots):
@@ -334,7 +337,7 @@ class ConsoleState:
                     if usb_changed:
                         existing.slot.usb_serial = ""
                         existing.uvc.rebind_usb(slot.usb_bus, slot.usb_address)
-                        existing.xu._sys_cache = None
+                        existing.xu.invalidate_cache()
                     if vid_changed and existing.worker.status()["subscribers"] > 0:
                         existing.worker.restart()
                     elif not existing.worker.status()["running"] and existing.worker.status()["subscribers"] > 0 and slot.video_index is not None:
@@ -380,7 +383,7 @@ class ConsoleState:
                         cam.slot.usb_address = ud["usb_address"]
                         cam.slot.usb_serial = ""
                         cam.uvc.rebind_usb(ud["usb_bus"], ud["usb_address"])
-                        cam.xu._sys_cache = None
+                        cam.xu.invalidate_cache()
         save_config(self.cfg)
         return [c.status_dict() for c in self.ordered_cameras()]
 
@@ -394,6 +397,13 @@ class ConsoleState:
     def ordered_cameras(self) -> list[CameraUnit]:
         return [self.cameras[cid] for cid in self.camera_order if cid in self.cameras]
 
+    def all_status_dicts(self) -> list[dict[str, Any]]:
+        cams = self.ordered_cameras()
+        if len(cams) <= 1:
+            return [c.status_dict() for c in cams]
+        futs = [self._status_pool.submit(c.status_dict) for c in cams]
+        return [f.result() for f in futs]
+
     def swap_usb_bindings(self) -> list[dict[str, Any]]:
         cams = self.ordered_cameras()
         if len(cams) < 2:
@@ -406,8 +416,8 @@ class ConsoleState:
         a.slot.usb_serial, b.slot.usb_serial = b.slot.usb_serial, a.slot.usb_serial
         a.uvc.rebind_usb(a.slot.usb_bus, a.slot.usb_address)
         b.uvc.rebind_usb(b.slot.usb_bus, b.slot.usb_address)
-        a.xu._sys_cache = None
-        b.xu._sys_cache = None
+        a.xu.invalidate_cache()
+        b.xu.invalidate_cache()
         save_config(self.cfg)
         return [c.status_dict() for c in cams]
 
@@ -430,6 +440,7 @@ class ConsoleState:
             t.start()
         for t in threads:
             t.join(timeout=6.0)
+        self._status_pool.shutdown(wait=False)
 
 
 class ConsoleHTTPServer(ThreadingHTTPServer):
@@ -443,6 +454,13 @@ class ConsoleHTTPServer(ThreadingHTTPServer):
 
 class ConsoleHandler(BaseHTTPRequestHandler):
     server: ConsoleHTTPServer
+
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
 
     def log_message(self, format: str, *args: Any) -> None:
         msg = format % args
@@ -552,9 +570,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     + f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii")
                 )
                 try:
-                    self.wfile.write(header)
-                    self.wfile.write(frame)
-                    self.wfile.write(b"\r\n")
+                    self.wfile.write(header + frame + b"\r\n")
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     break
@@ -593,7 +609,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/status":
-                cams_status = [c.status_dict() for c in self.st.ordered_cameras()]
+                cams_status = self.st.all_status_dicts()
                 primary = cams_status[0]
                 self._send_json({
                     "ok": True,
@@ -982,7 +998,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                         zoom_factor=body.get("gesture_zoom_factor"),
                         all_enabled=body.get("gesture_all"),
                     )
-                self._send_json({"ok": True, "camera_id": cam.slot.id, "applied": applied, "vendor": cam.xu.get_status()})
+                self._send_json({
+                    "ok": True,
+                    "camera_id": cam.slot.id,
+                    "applied": applied,
+                    "vendor": cam.xu.get_status(include_queries=False),
+                })
                 return
 
             if path == "/api/hw-presets/save":

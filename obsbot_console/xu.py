@@ -87,6 +87,16 @@ class OBSBOTVendorController:
         self._lock = threading.RLock()
         self._seq = 1
         self._sys_cache: dict[str, Any] | None = None
+        self._gestures_cache: dict[str, Any] | None = None
+        self._zoom_factor_cache: float | None = None
+        self._hw_presets_cache: list[dict[str, Any]] | None = None
+
+    def invalidate_cache(self) -> None:
+        with self._lock:
+            self._sys_cache = None
+            self._gestures_cache = None
+            self._zoom_factor_cache = None
+            self._hw_presets_cache = None
 
     def _next_seq(self) -> int:
         self._seq = (self._seq + 1) & 0xFFFF or 1
@@ -102,15 +112,15 @@ class OBSBOTVendorController:
         with self._lock:
             pkt = encode_frame(self._next_seq(), flags, dst, cmd, payload)
             self._xu_set(SEL_COMMAND, pkt)
-            time.sleep(0.04)
+            time.sleep(0.02)
 
     def send_query(self, dst: int, cmd: bytes, payload: bytes = b"", flags: int = FLAGS_QUERY) -> tuple[int, bytes] | None:
         with self._lock:
             seq = self._next_seq()
             pkt = encode_frame(seq, flags, dst, cmd, payload)
             self._xu_set(SEL_COMMAND, pkt)
-            for _ in range(5):
-                time.sleep(0.06)
+            for delay in (0.015, 0.025, 0.035, 0.05):
+                time.sleep(delay)
                 try:
                     rsp = self._xu_get(SEL_COMMAND)
                 except UVCError:
@@ -120,7 +130,7 @@ class OBSBOTVendorController:
                     return dec
             return None
 
-    def send_short(self, setting_id: int, value_bytes: bytes, settle_sec: float = 0.12) -> None:
+    def send_short(self, setting_id: int, value_bytes: bytes, settle_sec: float = 0.05) -> None:
         with self._lock:
             self._xu_set(SEL_STATUS, encode_short(setting_id, value_bytes))
             if settle_sec > 0:
@@ -139,24 +149,31 @@ class OBSBOTVendorController:
         self._sys_cache = info
         return dict(info)
 
-    def get_gestures(self) -> dict[str, Any]:
+    def get_gestures(self, force: bool = False) -> dict[str, Any]:
+        if self._gestures_cache is not None and not force:
+            return dict(self._gestures_cache)
         res = self.send_query(DST_GIMBAL, b"\x04\x01")
         if not res or len(res[1]) < 8:
-            return {}
+            return dict(self._gestures_cache) if self._gestures_cache else {}
         b = res[1]
-        return {
+        data = {
             "locked_target": bool(b[3]),
             "zoom": bool(b[4]),
             "dynamic_zoom": bool(b[5]),
             "direction_flip": bool(b[6]),
             "zoom_factor": round(b[7] / 10.0, 1),
         }
+        self._gestures_cache = data
+        return dict(data)
 
-    def get_zoom_factor(self) -> float | None:
+    def get_zoom_factor(self, force: bool = False) -> float | None:
+        if self._zoom_factor_cache is not None and not force:
+            return self._zoom_factor_cache
         res = self.send_query(DST_GIMBAL, b"\x04\x68")
         if res and len(res[1]) >= 4:
-            return round(struct.unpack("<f", res[1][:4])[0], 2)
-        return None
+            self._zoom_factor_cache = round(struct.unpack("<f", res[1][:4])[0], 2)
+            return self._zoom_factor_cache
+        return self._zoom_factor_cache
 
     def is_sleeping(self) -> bool | None:
         with self._lock:
@@ -185,15 +202,17 @@ class OBSBOTVendorController:
             return True
         return False
 
-    def get_status(self) -> dict[str, Any]:
+    def get_status(self, include_queries: bool = True) -> dict[str, Any]:
         with self._lock:
             raw = self._xu_get(SEL_STATUS)
             if len(raw) < 35:
                 raise UVCError(f"Short status block ({len(raw)} bytes)")
             auto_sleep_raw = struct.unpack_from("<h", raw, 10)[0]
             ai_code = raw[24]
+            gestures = self.get_gestures(force=False) if include_queries else (dict(self._gestures_cache) if self._gestures_cache else {})
+            zoom_factor = self.get_zoom_factor(force=False) if include_queries else self._zoom_factor_cache
             return {
-                "system": self.get_system_info(),
+                "system": self.get_system_info() if (include_queries or self._sys_cache) else {"firmware": None, "serial": None},
                 "sleep": bool(raw[2]),
                 "ai_mode": AI_MODES.get(ai_code, str(ai_code)),
                 "ai_mode_code": ai_code,
@@ -209,8 +228,8 @@ class OBSBOTVendorController:
                 "auto_sleep_enabled": auto_sleep_raw > 0,
                 "auto_sleep_sec": abs(auto_sleep_raw),
                 "status_light": int(raw[33]),
-                "gestures": self.get_gestures(),
-                "zoom_factor": self.get_zoom_factor(),
+                "gestures": gestures,
+                "zoom_factor": zoom_factor,
             }
 
     # --- Write controls ---
@@ -225,15 +244,15 @@ class OBSBOTVendorController:
             code = int(mode)
             if code not in AI_MODES:
                 raise ValueError(f"Invalid AI mode code {code} (0..3)")
-        self.send_short(0x16, struct.pack("<H", code), settle_sec=0.25)
-        for _ in range(4):
+        self.send_short(0x16, struct.pack("<H", code), settle_sec=0.05)
+        for _ in range(8):
             try:
                 raw = self._xu_get(SEL_STATUS)
                 if len(raw) > 24 and raw[24] == code:
                     break
             except UVCError:
                 pass
-            time.sleep(0.08)
+            time.sleep(0.03)
         return AI_MODES[code]
 
     def set_sleep(self, asleep: bool) -> bool:
@@ -290,7 +309,8 @@ class OBSBOTVendorController:
         x100 = int(round(f * 100))
         payload = struct.pack("<II", 2, x100)
         self.send_command(DST_ISP, b"\x42\x19", payload)
-        return round(x100 / 100.0, 2)
+        self._zoom_factor_cache = round(x100 / 100.0, 2)
+        return self._zoom_factor_cache
 
     def set_gestures(
         self,
@@ -316,7 +336,8 @@ class OBSBOTVendorController:
             x100 = int(round(f * 100))
             self.send_command(DST_ISP, b"\x42\x19", struct.pack("<II", 2, x100))
             self.send_command(DST_GIMBAL, b"\x44\x32", struct.pack("<f", x100 / 100.0))
-        return self.get_gestures()
+            self._zoom_factor_cache = round(x100 / 100.0, 2)
+        return self.get_gestures(force=True)
 
     def gimbal_reset(self) -> None:
         self.send_query(DST_GIMBAL, b"\x84\x38", b"\x01", flags=FLAGS_QUERY)
@@ -336,7 +357,9 @@ class OBSBOTVendorController:
 
     # --- Hardware 3-slot presets ---
 
-    def list_hw_presets(self) -> list[dict[str, Any]]:
+    def list_hw_presets(self, force: bool = False) -> list[dict[str, Any]]:
+        if self._hw_presets_cache is not None and not force:
+            return [dict(p) for p in self._hw_presets_cache]
         out: list[dict[str, Any]] = []
         for slot in range(3):
             res = self.send_query(DST_GIMBAL, b"\x04\x3b", struct.pack("<I", slot), flags=FLAGS_QUERY_SLOT)
@@ -345,7 +368,8 @@ class OBSBOTVendorController:
                 out.append({"slot": slot, "occupied": True, "name": name})
             else:
                 out.append({"slot": slot, "occupied": False, "name": ""})
-        return out
+        self._hw_presets_cache = out
+        return [dict(p) for p in out]
 
     def save_hw_preset(self, slot: int, name: str = "") -> dict[str, Any]:
         s = int(slot)
@@ -361,6 +385,7 @@ class OBSBOTVendorController:
         if name:
             nb = name.encode("utf-8")[:24]
             self.send_command(DST_GIMBAL, b"\x84\x3a", struct.pack("<I", s) + nb)
+        self._hw_presets_cache = None
         return {"slot": s, "name": name or f"HW Preset {s + 1}", "zoom_factor": zf}
 
     def recall_hw_preset(self, slot: int) -> dict[str, Any]:

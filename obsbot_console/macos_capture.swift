@@ -78,9 +78,6 @@ final class FrameDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
 let session = AVCaptureSession()
 session.beginConfiguration()
-if session.canSetSessionPreset(.inputPriority) {
-    session.sessionPreset = .inputPriority
-}
 
 do {
     let input = try AVCaptureDeviceInput(device: device)
