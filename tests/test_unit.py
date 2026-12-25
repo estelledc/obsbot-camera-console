@@ -243,6 +243,35 @@ class TestUnit(unittest.TestCase):
         w.remove_frame_sink(cb)
         self.assertEqual(len(w._frame_sinks), 0)
 
+    def test_media_recording_crash_detaches_worker_sink(self) -> None:
+        import queue
+        from obsbot_console.media import MediaManager
+        from obsbot_console.worker import StreamMjpegWorker
+
+        class _DeadProc:
+            returncode = 1
+            stdin = stdout = stderr = None
+            def poll(self) -> int:
+                return 1
+
+        cfg = ConsoleConfig()
+        w = StreamMjpegWorker(cfg)
+        m = MediaManager(cfg, w)
+        q: queue.Queue[bytes | None] = queue.Queue()
+        sink = lambda _f: None
+        w.add_frame_sink(sink)
+        w._subscribers = 1
+        m._rec_proc = _DeadProc()  # type: ignore[assignment]
+        m._rec_sink = sink
+        m._rec_queue = q
+        m._rec_subscribed = True
+
+        st = m.recording_status()
+        self.assertFalse(st["recording"])
+        self.assertEqual(len(w._frame_sinks), 0)
+        self.assertEqual(w._subscribers, 0)
+        self.assertIsNone(q.get_nowait())
+
 
 if __name__ == "__main__":
     unittest.main()

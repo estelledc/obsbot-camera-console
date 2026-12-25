@@ -295,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
             return _emit({"ok": True, "camera_id": slot.id, "zoom_factor": xu.set_isp_zoom(args.factor)}, pretty)
 
         if args.command == "ai":
+            if str(args.mode).strip().lower() != "off":
+                xu.ensure_awake()
             return _emit({"ok": True, "camera_id": slot.id, "ai_mode": xu.set_ai_mode(args.mode)}, pretty)
 
         if args.command == "sleep":

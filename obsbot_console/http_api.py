@@ -304,6 +304,7 @@ class ConsoleState:
         b_bus, b_addr = b.slot.usb_bus, b.slot.usb_address
         a.slot.usb_bus, a.slot.usb_address = b_bus, b_addr
         b.slot.usb_bus, b.slot.usb_address = a_bus, a_addr
+        a.slot.usb_serial, b.slot.usb_serial = b.slot.usb_serial, a.slot.usb_serial
         a.uvc.rebind_usb(a.slot.usb_bus, a.slot.usb_address)
         b.uvc.rebind_usb(b.slot.usb_bus, b.slot.usb_address)
         a.xu._sys_cache = None
@@ -659,7 +660,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                                     cam.slot.video_device_id = str(vdev.get("device_id") or "") if vdev else ""
                                     if vdev and vdev.get("usb_bus") is not None:
                                         usb_devs = enumerate_obsbot_usb_devices(self.st.cfg.resolved_libusb(), self.st.cfg.vid)
-                                        ud = next((u for u in usb_devs if u["usb_bus"] == vdev["usb_bus"]), None)
+                                        used_other = {
+                                            (c.slot.usb_bus, c.slot.usb_address)
+                                            for c in self.st.ordered_cameras()
+                                            if c.slot.id != cam.slot.id and c.slot.usb_bus is not None and c.slot.usb_address is not None
+                                        }
+                                        ud = next(
+                                            (u for u in usb_devs if u["usb_bus"] == vdev["usb_bus"] and (u["usb_bus"], u["usb_address"]) not in used_other),
+                                            None,
+                                        )
                                         if ud:
                                             cam.slot.usb_bus = ud["usb_bus"]
                                             cam.slot.usb_address = ud["usb_address"]
@@ -759,6 +768,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
             if path == "/api/ptz/velocity":
                 cam = self._resolve_cam(query, body)
+                cam.xu.ensure_awake()
                 res = cam.xu.gimbal_velocity(
                     pitch=float(body.get("pitch") or 0.0),
                     yaw=float(body.get("yaw") or 0.0),
@@ -1038,6 +1048,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
             self._send_json({"ok": False, "error": f"Not found: {path}"}, 404)
         except (ValueError, RuntimeError) as exc:
+            LOGGER.warning("HTTP DELETE %s -> 400: %s", path, exc)
             self._send_json({"ok": False, "error": str(exc)}, 400)
 
 

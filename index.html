@@ -651,6 +651,7 @@ function buildCameraCards() {
 
     card.querySelector("[data-role='title']").onclick = async (e) => {
       e.stopPropagation();
+      selectActiveCam(cam.id);
       const cur = cameraMap[cam.id]?.label || cam.label;
       const next = prompt("修改机位别名：", cur);
       if (next && next.trim() && next.trim() !== cur) {
@@ -729,6 +730,7 @@ function buildCameraCards() {
     };
 
     card.querySelector("[data-role='selQuality']").onchange = async (e) => {
+      selectActiveCam(cam.id);
       const q = e.target.value;
       try {
         await api("/api/stream/quality", { method: "POST", body: JSON.stringify({ cam: cam.id, quality: q }) });
@@ -737,6 +739,7 @@ function buildCameraCards() {
     };
 
     card.querySelector("[data-role='selVideo']").onchange = async (e) => {
+      selectActiveCam(cam.id);
       const vidx = Number(e.target.value);
       try {
         await api("/api/cameras/config", { method: "POST", body: JSON.stringify({ cam: cam.id, video_index: vidx }) });
@@ -746,6 +749,7 @@ function buildCameraCards() {
     };
 
     card.querySelector("[data-role='selAudio']").onchange = async (e) => {
+      selectActiveCam(cam.id);
       const aidx = Number(e.target.value);
       try {
         await api("/api/cameras/config", { method: "POST", body: JSON.stringify({ cam: cam.id, audio_index: aidx }) });
@@ -953,18 +957,24 @@ async function centerPtz(resetZoom = false) {
 
 $("slPan").onchange = async () => {
   const reqCam = activeCamId;
-  const d = await api("/api/ptz/move", { method: "POST", body: JSON.stringify({ cam: reqCam, pan_deg: Number($("slPan").value) }) });
-  if (reqCam === activeCamId) updatePtzUI(d.ptz);
+  try {
+    const d = await api("/api/ptz/move", { method: "POST", body: JSON.stringify({ cam: reqCam, pan_deg: Number($("slPan").value) }) });
+    if (reqCam === activeCamId) updatePtzUI(d.ptz);
+  } catch (e) { toast("云台移动失败：" + e.message); }
 };
 $("slTilt").onchange = async () => {
   const reqCam = activeCamId;
-  const d = await api("/api/ptz/move", { method: "POST", body: JSON.stringify({ cam: reqCam, tilt_deg: Number($("slTilt").value) }) });
-  if (reqCam === activeCamId) updatePtzUI(d.ptz);
+  try {
+    const d = await api("/api/ptz/move", { method: "POST", body: JSON.stringify({ cam: reqCam, tilt_deg: Number($("slTilt").value) }) });
+    if (reqCam === activeCamId) updatePtzUI(d.ptz);
+  } catch (e) { toast("云台移动失败：" + e.message); }
 };
 $("slZoom").onchange = async () => {
   const reqCam = activeCamId;
-  const d = await api("/api/ptz/move", { method: "POST", body: JSON.stringify({ cam: reqCam, zoom: Number($("slZoom").value) }) });
-  if (reqCam === activeCamId) updatePtzUI(d.ptz);
+  try {
+    const d = await api("/api/ptz/move", { method: "POST", body: JSON.stringify({ cam: reqCam, zoom: Number($("slZoom").value) }) });
+    if (reqCam === activeCamId) updatePtzUI(d.ptz);
+  } catch (e) { toast("变焦失败：" + e.message); }
 };
 $("slZoomF").oninput = () => { $("valZoomF").textContent = Number($("slZoomF").value).toFixed(1) + "x"; };
 $("slZoomF").onchange = async () => {
@@ -1039,13 +1049,19 @@ function renderHwPresets(list) {
 }
 
 async function saveHwPreset(slot) {
-  const d = await api("/api/hw-presets/save", { method: "POST", body: JSON.stringify({ cam: activeCamId, slot, name: "HW-" + (slot + 1) }) });
-  renderHwPresets(d.hw_presets);
-  toast("已存入机内槽位 " + (slot + 1));
+  const reqCam = activeCamId;
+  try {
+    const d = await api("/api/hw-presets/save", { method: "POST", body: JSON.stringify({ cam: reqCam, slot, name: "HW-" + (slot + 1) }) });
+    if (reqCam === activeCamId) renderHwPresets(d.hw_presets);
+    toast("已存入机内槽位 " + (slot + 1));
+  } catch (e) { toast("保存硬件预设失败：" + e.message); }
 }
 async function recallHwPreset(slot) {
-  await api("/api/hw-presets/recall", { method: "POST", body: JSON.stringify({ cam: activeCamId, slot }) });
-  toast("已调用机内槽位 " + (slot + 1));
+  const reqCam = activeCamId;
+  try {
+    await api("/api/hw-presets/recall", { method: "POST", body: JSON.stringify({ cam: reqCam, slot }) });
+    toast("已调用机内槽位 " + (slot + 1));
+  } catch (e) { toast("调用硬件预设失败：" + e.message); }
 }
 
 async function loadVendor() {
@@ -1106,25 +1122,33 @@ async function loadPresets() {
 }
 
 async function savePreset() {
+  const reqCam = activeCamId;
   const name = $("presetName").value.trim() || ("机位 " + (Date.now() % 1000));
   const id = String(Date.now());
-  const d = await api("/api/presets/save", { method: "POST", body: JSON.stringify({ cam: activeCamId, id, name }) });
-  allPresets = d.presets || {};
-  $("presetName").value = "";
-  toast("已保存预设：" + name);
-  renderPresets();
+  try {
+    const d = await api("/api/presets/save", { method: "POST", body: JSON.stringify({ cam: reqCam, id, name }) });
+    allPresets = d.presets || {};
+    $("presetName").value = "";
+    toast("已保存预设：" + name);
+    renderPresets();
+  } catch (e) { toast("保存预设失败：" + e.message); }
 }
 
 async function gotoPreset(id) {
-  const d = await api("/api/presets/goto", { method: "POST", body: JSON.stringify({ cam: activeCamId, id }) });
-  updatePtzUI(d.ptz);
-  toast("已跳转到：" + d.preset.name);
+  const reqCam = activeCamId;
+  try {
+    const d = await api("/api/presets/goto", { method: "POST", body: JSON.stringify({ cam: reqCam, id }) });
+    if (reqCam === activeCamId) updatePtzUI(d.ptz);
+    toast("已跳转到：" + d.preset.name);
+  } catch (e) { toast("跳转预设失败：" + e.message); }
 }
 
 async function delPreset(id) {
-  const d = await api("/api/presets/" + encodeURIComponent(id), { method: "DELETE" });
-  allPresets = d.presets || {};
-  renderPresets();
+  try {
+    const d = await api("/api/presets/" + encodeURIComponent(id), { method: "DELETE" });
+    allPresets = d.presets || {};
+    renderPresets();
+  } catch (e) { toast("删除预设失败：" + e.message); }
 }
 
 const IMAGE_ORDER = [
@@ -1151,8 +1175,10 @@ async function loadControls() {
         const valEl = row.querySelector(".val");
         inp.onchange = async () => {
           const v = inp.checked ? 1 : 0;
-          await api("/api/control", { method: "POST", body: JSON.stringify({ cam: reqCam, name: k, value: v }) });
-          valEl.textContent = v ? "开" : "关";
+          try {
+            await api("/api/control", { method: "POST", body: JSON.stringify({ cam: reqCam, name: k, value: v }) });
+            valEl.textContent = v ? "开" : "关";
+          } catch (e) { toast("设置失败：" + e.message); }
         };
       } else {
         const min = c.min ?? 0, max = c.max ?? 100;
@@ -1161,7 +1187,9 @@ async function loadControls() {
         const valEl = row.querySelector(".val");
         inp.oninput = () => { valEl.textContent = inp.value; };
         inp.onchange = async () => {
-          await api("/api/control", { method: "POST", body: JSON.stringify({ cam: reqCam, name: k, value: Number(inp.value) }) });
+          try {
+            await api("/api/control", { method: "POST", body: JSON.stringify({ cam: reqCam, name: k, value: Number(inp.value) }) });
+          } catch (e) { toast("设置失败：" + e.message); }
         };
       }
       box.appendChild(row);
@@ -1170,9 +1198,11 @@ async function loadControls() {
 }
 
 async function resetImage() {
-  await api("/api/controls/reset", { method: "POST", body: JSON.stringify({ cam: activeCamId }) });
-  toast("已恢复默认画质参数");
-  loadControls();
+  try {
+    await api("/api/controls/reset", { method: "POST", body: JSON.stringify({ cam: activeCamId }) });
+    toast("已恢复默认画质参数");
+    loadControls();
+  } catch (e) { toast("恢复默认失败：" + e.message); }
 }
 
 $("mediaFilter").onchange = () => refreshMedia();

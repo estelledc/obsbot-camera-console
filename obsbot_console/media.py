@@ -121,7 +121,36 @@ class MediaManager:
         target.unlink()
         return True
 
+    def _detach_rec_sink(self) -> tuple[queue.Queue[bytes | None] | None, threading.Thread | None]:
+        with self._lock:
+            rec_sink = self._rec_sink
+            rec_queue = self._rec_queue
+            rec_feeder = self._rec_feeder
+            subscribed = self._rec_subscribed
+            self._rec_sink = None
+            self._rec_queue = None
+            self._rec_feeder = None
+            self._rec_subscribed = False
+        if rec_sink is not None:
+            self.worker.remove_frame_sink(rec_sink)
+        if subscribed:
+            self.worker.unsubscribe()
+        if rec_queue is not None:
+            try:
+                rec_queue.put_nowait(None)
+            except queue.Full:
+                try:
+                    rec_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    rec_queue.put_nowait(None)
+                except queue.Full:
+                    pass
+        return rec_queue, rec_feeder
+
     def recording_status(self) -> dict[str, Any]:
+        stale_feeder: threading.Thread | None = None
         with self._lock:
             active = self._rec_proc is not None and self._rec_proc.poll() is None
             if self._rec_proc is not None and not active:
@@ -129,8 +158,9 @@ class MediaManager:
                     self._rec_error = " | ".join(self._rec_stderr_tail[-3:])[-400:]
                 self._close_proc_pipes(self._rec_proc)
                 self._rec_proc = None
+                _, stale_feeder = self._detach_rec_sink()
             size = self._rec_path.stat().st_size if (self._rec_path and self._rec_path.exists()) else 0
-            return {
+            status = {
                 "camera_id": self.camera_id,
                 "recording": active,
                 "filename": self._rec_path.name if active and self._rec_path else None,
@@ -141,6 +171,9 @@ class MediaManager:
                 "audio_index": self._rec_audio_idx if active else None,
                 "last_error": self._rec_error,
             }
+        if stale_feeder and stale_feeder.is_alive():
+            stale_feeder.join(timeout=1.0)
+        return status
 
     @staticmethod
     def _close_proc_pipes(proc: subprocess.Popen[bytes]) -> None:
@@ -352,34 +385,11 @@ class MediaManager:
     def stop_recording(self) -> dict[str, Any]:
         with self._lock:
             cap_proc = self._rec_cap_proc
-            rec_sink = self._rec_sink
-            rec_queue = self._rec_queue
-            rec_feeder = self._rec_feeder
-            subscribed = self._rec_subscribed
             proc = self._rec_proc
             path = self._rec_path
             self._rec_cap_proc = None
-            self._rec_sink = None
-            self._rec_queue = None
-            self._rec_feeder = None
-            self._rec_subscribed = False
             self._rec_proc = None
-        if rec_sink is not None:
-            self.worker.remove_frame_sink(rec_sink)
-        if subscribed:
-            self.worker.unsubscribe()
-        if rec_queue is not None:
-            try:
-                rec_queue.put_nowait(None)
-            except queue.Full:
-                try:
-                    rec_queue.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    rec_queue.put_nowait(None)
-                except queue.Full:
-                    pass
+        rec_queue, rec_feeder = self._detach_rec_sink()
         if rec_feeder and rec_feeder.is_alive():
             rec_feeder.join(timeout=2.0)
         if cap_proc and cap_proc.poll() is None:
