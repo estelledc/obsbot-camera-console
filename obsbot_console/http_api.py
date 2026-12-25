@@ -850,6 +850,62 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "camera_id": cam.slot.id, "ptz": ptz})
                 return
 
+            if path == "/api/ptz/home/save":
+                targets = self.st.ordered_cameras() if body.get("all") else [self._resolve_cam(query, body)]
+                saved: dict[str, Any] = {}
+                for cam in targets:
+                    ptz = cam.uvc.get_ptz()
+                    zf = None
+                    try:
+                        zf = cam.xu.get_zoom_factor()
+                    except UVCError:
+                        pass
+                    home = {
+                        "pan_deg": ptz["pan_deg"],
+                        "tilt_deg": ptz["tilt_deg"],
+                        "zoom": ptz["zoom"],
+                        "zoom_factor": zf if zf is not None else 1.0,
+                    }
+                    cam.slot.home_ptz = home
+                    saved[cam.slot.id] = home
+                save_config(self.st.cfg)
+                self._send_json({"ok": True, "saved": saved, "cameras": [c.status_dict() for c in self.st.ordered_cameras()]})
+                return
+
+            if path == "/api/ptz/home/goto":
+                cam = self._resolve_cam(query, body)
+                cam.xu.ensure_awake()
+                home = cam.slot.home_ptz
+                if isinstance(home, dict) and "pan_deg" in home and "tilt_deg" in home:
+                    if home.get("zoom_factor") is not None:
+                        try:
+                            cam.xu.set_isp_zoom(float(home["zoom_factor"]))
+                        except UVCError:
+                            pass
+                    ptz = cam.uvc.set_ptz(
+                        pan_deg=float(home["pan_deg"]),
+                        tilt_deg=float(home["tilt_deg"]),
+                        zoom=int(home.get("zoom", 0)),
+                    )
+                    self._send_json({"ok": True, "camera_id": cam.slot.id, "used_custom_home": True, "home": home, "ptz": ptz})
+                    return
+                # Fallback to hardware center (0, 0) when no custom home is saved
+                try:
+                    cam.xu.gimbal_reset()
+                    cam.xu.set_isp_zoom(1.0)
+                except UVCError:
+                    pass
+                ptz = cam.uvc.center(reset_zoom=True)
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "used_custom_home": False, "ptz": ptz})
+                return
+
+            if path == "/api/ptz/home/clear":
+                cam = self._resolve_cam(query, body)
+                cam.slot.home_ptz = None
+                save_config(self.st.cfg)
+                self._send_json({"ok": True, "camera_id": cam.slot.id, "cameras": [c.status_dict() for c in self.st.ordered_cameras()]})
+                return
+
             if path == "/api/ptz/velocity":
                 cam = self._resolve_cam(query, body)
                 cam.xu.ensure_awake()

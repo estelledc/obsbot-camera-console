@@ -124,6 +124,7 @@ class CameraSlotConfig:
     usb_serial: str = ""
     quality: str = "720p30"
     mjpeg_quality: int = 4
+    home_ptz: dict[str, Any] | None = None
 
     def quality_spec(self) -> dict[str, Any]:
         return QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS["720p30"])

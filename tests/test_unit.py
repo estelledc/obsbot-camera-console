@@ -101,7 +101,16 @@ class TestUnit(unittest.TestCase):
             cfg = ConsoleConfig(
                 view_mode="pip",
                 cameras=[
-                    CameraSlotConfig(id="cam1", label="Left", video_index=0, audio_index=1, usb_bus=1, usb_address=1, quality="720p30"),
+                    CameraSlotConfig(
+                        id="cam1",
+                        label="Left",
+                        video_index=0,
+                        audio_index=1,
+                        usb_bus=1,
+                        usb_address=1,
+                        quality="720p30",
+                        home_ptz={"pan_deg": -25.0, "tilt_deg": 10.0, "zoom": 0, "zoom_factor": 1.2},
+                    ),
                     CameraSlotConfig(id="cam2", label="Right", video_index=1, audio_index=2, usb_bus=3, usb_address=1, quality="1080p30"),
                 ],
             )
@@ -110,6 +119,8 @@ class TestUnit(unittest.TestCase):
             self.assertEqual(loaded.view_mode, "pip")
             self.assertEqual(len(loaded.cameras), 2)
             self.assertEqual(loaded.cameras[0].label, "Left")
+            self.assertEqual(loaded.cameras[0].home_ptz, {"pan_deg": -25.0, "tilt_deg": 10.0, "zoom": 0, "zoom_factor": 1.2})
+            self.assertIsNone(loaded.cameras[1].home_ptz)
             self.assertEqual(loaded.cameras[1].usb_bus, 3)
             self.assertEqual(loaded.cameras[1].quality, "1080p30")
 

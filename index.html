@@ -236,7 +236,8 @@
   <span class="brand">OBSBOT Console</span>
   <div id="camPills" class="row"></div>
   <button id="btnHandAll" class="feature-btn" title="一键给全部相机开启/关闭手部追踪">双路手部追踪</button>
-  <button id="btnCenterAll" class="feature-btn" title="一键将全部相机云台回中并重置变焦">全部复位</button>
+  <button id="btnCenterAll" class="feature-btn" title="一键将全部相机回到各自自定义的复位点（未设置则回中）">全部复位</button>
+  <button id="btnSaveHomeAll" class="sm" title="将当前全部相机的云台角度与变焦保存为各自的默认复位点">存全部复位点</button>
   <span class="spacer"></span>
   <div class="seg" id="viewModeSeg" title="视图布局">
     <button data-mode="split" class="active">并排</button>
@@ -258,7 +259,7 @@
   <div>
     <div id="stages" class="stages mode-split"></div>
     <div class="hint-bar">
-      <span>快捷键：<b>1 / 2</b> 切机位 · <b>H</b> 手部追踪 · <b>0 / R</b> 回中复位 · 方向键 / WASD 控云台 · +/- 变焦 · Space 拍照</span>
+      <span>快捷键：<b>1 / 2</b> 切机位 · <b>H</b> 手部追踪 · <b>0 / R</b> 复位（优先自定义复位点） · 方向键 / WASD 控云台 · +/- 变焦 · Space 拍照</span>
       <span id="sleepHint"></span>
     </div>
   </div>
@@ -663,7 +664,8 @@ function buildCameraCards() {
       <div class="cam-foot">
         <div class="cam-foot-row">
           <button class="sm feature-btn" data-role="btnHand" title="一键开启/关闭该机位手部追踪">手部追踪</button>
-          <button class="sm feature-btn" data-role="btnCenter" title="一键将该机位云台回中并重置变焦">回中复位</button>
+          <button class="sm feature-btn" data-role="btnCenter" title="回到该机位自定义复位点（未设置则回中）">回中复位</button>
+          <button class="sm" data-role="btnSetHome" title="将当前云台位置与变焦设为该机位的默认复位点">设为复位点</button>
           <button class="sm primary" data-role="btnStream">开启预览</button>
           <button class="sm" data-role="btnSnap">拍照</button>
           <button class="sm" data-role="btnRec">录像</button>
@@ -723,13 +725,23 @@ function buildCameraCards() {
     card.querySelector("[data-role='btnCenter']").onclick = async (e) => {
       e.stopPropagation();
       selectActiveCam(cam.id);
+      await gotoHomePtz(cam.id);
+    };
+
+    card.querySelector("[data-role='btnSetHome']").onclick = async (e) => {
+      e.stopPropagation();
+      selectActiveCam(cam.id);
       const curLabel = cameraMap[cam.id]?.label || cam.id;
       try {
-        const d = await api("/api/ptz/center", { method: "POST", body: JSON.stringify({ cam: cam.id, reset_zoom: true }) });
-        if (cam.id === activeCamId) updatePtzUI(d.ptz);
-        toast(`${curLabel}：已回中并复位变焦`);
+        const d = await api("/api/ptz/home/save", { method: "POST", body: JSON.stringify({ cam: cam.id }) });
+        const h = d.saved && d.saved[cam.id];
+        if (h) {
+          toast(`${curLabel} 复位点已保存：Pan ${h.pan_deg}°, Tilt ${h.tilt_deg}°${h.zoom_factor ? `, ${h.zoom_factor}x` : ""}`);
+        } else {
+          toast(`${curLabel} 复位点已保存`);
+        }
         pollStatus();
-      } catch (err) { toast(`${curLabel} 复位失败：` + err.message); }
+      } catch (err) { toast(`${curLabel} 保存复位点失败：` + err.message); }
     };
 
     card.querySelector("[data-role='btnStream']").onclick = async (e) => {
@@ -904,6 +916,18 @@ function updateCameraCardUI(cam) {
     btnHand.textContent = isHand ? "手部追踪 ✓" : "手部追踪";
     btnHand.className = isHand ? "sm feature-btn primary" : "sm feature-btn";
   }
+  const btnCenter = card.querySelector("[data-role='btnCenter']");
+  if (btnCenter) {
+    const home = cam.slot && cam.slot.home_ptz;
+    if (home) {
+      const zTxt = home.zoom_factor ? `, ${home.zoom_factor}x` : "";
+      btnCenter.textContent = "复位 ●";
+      btnCenter.title = `回到自定义复位点 (Pan ${home.pan_deg}°, Tilt ${home.tilt_deg}°${zTxt})`;
+    } else {
+      btnCenter.textContent = "回中复位";
+      btnCenter.title = "回到硬件中心 (0°, 0°)；点击右侧「设为复位点」可自定义";
+    }
+  }
   const hudAi = card.querySelector("[data-role='hudAi']");
   if (hudAi) {
     if (aiMode && aiMode !== "off") {
@@ -952,12 +976,22 @@ $("btnHandAll").onclick = async () => {
 
 $("btnCenterAll").onclick = async () => {
   try {
-    await Promise.all(cameras.map(c =>
-      api("/api/ptz/center", { method: "POST", body: JSON.stringify({ cam: c.id, reset_zoom: true }) })
+    const results = await Promise.all(cameras.map(c =>
+      api("/api/ptz/home/goto", { method: "POST", body: JSON.stringify({ cam: c.id }) })
     ));
-    toast("已将全部相机云台回中并复位变焦");
+    const anyCustom = results.some(r => r.used_custom_home);
+    toast(anyCustom ? "已将全部相机复位到各自设定的复位点" : "已将全部相机回中并复位变焦");
     pollStatus();
   } catch (e) { toast("全部复位失败：" + e.message); }
+};
+
+$("btnSaveHomeAll").onclick = async () => {
+  try {
+    const d = await api("/api/ptz/home/save", { method: "POST", body: JSON.stringify({ all: true }) });
+    const count = Object.keys(d.saved || {}).length;
+    toast(`已将当前 ${count} 路机位的位置保存为默认复位点`);
+    pollStatus();
+  } catch (e) { toast("保存全部复位点失败：" + e.message); }
 };
 
 $("btnSwapOrder").onclick = async () => {
@@ -1057,6 +1091,23 @@ async function stepPtz(dpan, dtilt, dzoom = 0) {
     });
     if (reqCam === activeCamId) updatePtzUI(d.ptz);
   } catch (e) { toast(e.message); }
+}
+
+async function gotoHomePtz(camId = activeCamId) {
+  const curLabel = cameraMap[camId]?.label || camId;
+  try {
+    const d = await api("/api/ptz/home/goto", {
+      method: "POST",
+      body: JSON.stringify({ cam: camId }),
+    });
+    if (camId === activeCamId) updatePtzUI(d.ptz);
+    if (d.used_custom_home && d.home_ptz) {
+      toast(`${curLabel}：已回到自定义复位点 (${d.home_ptz.pan_deg}°, ${d.home_ptz.tilt_deg}°)`);
+    } else {
+      toast(`${curLabel}：已回中并复位变焦`);
+    }
+    pollStatus();
+  } catch (e) { toast(`${curLabel} 复位失败：` + e.message); }
 }
 
 async function centerPtz(resetZoom = false) {
@@ -1452,7 +1503,7 @@ window.addEventListener("keydown", (e) => {
   else if (e.key === "ArrowDown" || e.key === "s") { e.preventDefault(); stepPtz(0, -stepDeg); }
   else if (e.key === "+" || e.key === "=") { e.preventDefault(); stepPtz(0, 0, 1); }
   else if (e.key === "-") { e.preventDefault(); stepPtz(0, 0, -1); }
-  else if (e.key === "0" || e.key === "r" || e.key === "R") { e.preventDefault(); centerPtz(true); }
+  else if (e.key === "0" || e.key === "r" || e.key === "R") { e.preventDefault(); gotoHomePtz(activeCamId); }
   else if (e.key === "h" || e.key === "H") {
     e.preventDefault();
     const isHand = cameraMap[activeCamId]?.device?.ai_mode === "hand";
