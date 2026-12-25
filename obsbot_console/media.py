@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
+import queue
 import shutil
 import subprocess
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import CameraSlotConfig, ConsoleConfig
 from .platform_media import (
@@ -43,6 +44,10 @@ class MediaManager:
         self._lock = threading.RLock()
         self._rec_proc: subprocess.Popen[bytes] | None = None
         self._rec_cap_proc: subprocess.Popen[bytes] | None = None
+        self._rec_sink: Callable[[bytes], None] | None = None
+        self._rec_queue: queue.Queue[bytes | None] | None = None
+        self._rec_feeder: threading.Thread | None = None
+        self._rec_subscribed: bool = False
         self._rec_path: Path | None = None
         self._rec_start_ts: float = 0.0
         self._rec_with_audio: bool = True
@@ -194,20 +199,13 @@ class MediaManager:
 
             helper = ensure_macos_capture_helper() if (backend == "avfoundation" and vdev.get("unique_id")) else None
             cap_proc: subprocess.Popen[bytes] | None = None
+            rec_sink: Callable[[bytes], None] | None = None
+            rec_queue: queue.Queue[bytes | None] | None = None
+            rec_feeder: threading.Thread | None = None
+            subscribed = False
+
             if helper:
-                cap_cmd = [
-                    helper,
-                    "--unique-id", str(vdev["unique_id"]),
-                    "--width", str(spec["width"]),
-                    "--height", str(spec["height"]),
-                    "--fps", str(spec["fps"]),
-                    "--jpeg-quality", "0.90",
-                ]
-                cap_proc = subprocess.Popen(
-                    cap_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                )
+                # Reuse the shared StreamMjpegWorker capture process instead of opening the camera twice
                 cmd = [
                     ffmpeg_bin,
                     "-hide_banner",
@@ -234,12 +232,56 @@ class MediaManager:
                 self._rec_stderr_tail = []
                 proc = subprocess.Popen(
                     cmd,
-                    stdin=cap_proc.stdout,
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                 )
-                if cap_proc.stdout:
-                    cap_proc.stdout.close()
+                rec_queue = queue.Queue(maxsize=45)
+
+                def _on_frame(frame: bytes, q: queue.Queue[bytes | None] = rec_queue) -> None:
+                    try:
+                        q.put_nowait(frame)
+                    except queue.Full:
+                        # Drop oldest frame rather than stalling the live preview worker
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            q.put_nowait(frame)
+                        except queue.Full:
+                            pass
+
+                def _feed_ffmpeg(p: subprocess.Popen[bytes], q: queue.Queue[bytes | None]) -> None:
+                    try:
+                        while True:
+                            item = q.get()
+                            if item is None:
+                                break
+                            if p.poll() is not None or not p.stdin:
+                                break
+                            p.stdin.write(item)
+                    except (BrokenPipeError, OSError, ValueError):
+                        pass
+                    finally:
+                        if p.stdin:
+                            try:
+                                p.stdin.flush()
+                                p.stdin.close()
+                            except Exception:
+                                pass
+
+                rec_sink = _on_frame
+                self.worker.add_frame_sink(rec_sink)
+                self.worker.subscribe()
+                subscribed = True
+                rec_feeder = threading.Thread(
+                    target=_feed_ffmpeg,
+                    args=(proc, rec_queue),
+                    name=f"obsbot-rec-feed-{self.camera_id}",
+                    daemon=True,
+                )
+                rec_feeder.start()
             else:
                 input_args = build_ffmpeg_input_args(
                     backend=backend,
@@ -274,6 +316,10 @@ class MediaManager:
                     stderr=subprocess.PIPE,
                 )
             self._rec_cap_proc = cap_proc
+            self._rec_sink = rec_sink
+            self._rec_queue = rec_queue
+            self._rec_feeder = rec_feeder
+            self._rec_subscribed = subscribed
             self._rec_proc = proc
             self._rec_path = out_path
             self._rec_start_ts = time.time()
@@ -306,10 +352,36 @@ class MediaManager:
     def stop_recording(self) -> dict[str, Any]:
         with self._lock:
             cap_proc = self._rec_cap_proc
+            rec_sink = self._rec_sink
+            rec_queue = self._rec_queue
+            rec_feeder = self._rec_feeder
+            subscribed = self._rec_subscribed
             proc = self._rec_proc
             path = self._rec_path
             self._rec_cap_proc = None
+            self._rec_sink = None
+            self._rec_queue = None
+            self._rec_feeder = None
+            self._rec_subscribed = False
             self._rec_proc = None
+        if rec_sink is not None:
+            self.worker.remove_frame_sink(rec_sink)
+        if subscribed:
+            self.worker.unsubscribe()
+        if rec_queue is not None:
+            try:
+                rec_queue.put_nowait(None)
+            except queue.Full:
+                try:
+                    rec_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    rec_queue.put_nowait(None)
+                except queue.Full:
+                    pass
+        if rec_feeder and rec_feeder.is_alive():
+            rec_feeder.join(timeout=2.0)
         if cap_proc and cap_proc.poll() is None:
             try:
                 cap_proc.terminate()
@@ -322,11 +394,9 @@ class MediaManager:
                     pass
         if proc and proc.poll() is None:
             try:
-                if proc.stdin and not cap_proc:
+                if proc.stdin and not cap_proc and rec_queue is None:
                     proc.stdin.write(b"q\n")
                     proc.stdin.flush()
-                else:
-                    proc.terminate()
                 proc.wait(timeout=5.0)
             except Exception:
                 try:

@@ -645,8 +645,7 @@ function buildCameraCards() {
       </div>
     `;
 
-    card.addEventListener("click", (e) => {
-      if (["BUTTON", "SELECT", "INPUT", "OPTION"].includes(e.target.tagName)) return;
+    card.addEventListener("click", () => {
       selectActiveCam(cam.id);
     });
 
@@ -665,6 +664,7 @@ function buildCameraCards() {
 
     card.querySelector("[data-role='btnIdentify']").onclick = async (e) => {
       e.stopPropagation();
+      selectActiveCam(cam.id);
       try {
         const d = await api("/api/cameras/identify", { method: "POST", body: JSON.stringify({ cam: cam.id }) });
         toast(d.busy ? `${cameraMap[cam.id]?.label || cam.id} 正在闪灯中...` : `已闪烁 ${cameraMap[cam.id]?.label || cam.id} 指示灯`);
@@ -673,6 +673,7 @@ function buildCameraCards() {
 
     card.querySelector("[data-role='btnStream']").onclick = async (e) => {
       e.stopPropagation();
+      selectActiveCam(cam.id);
       if (streamEnabled[cam.id]) {
         setCamStreamUI(cam.id, false);
         await api("/api/stream/stop", { method: "POST", body: JSON.stringify({ cam: cam.id }) }).catch(() => {});
@@ -685,6 +686,7 @@ function buildCameraCards() {
 
     card.querySelector("[data-role='btnSnap']").onclick = async (e) => {
       e.stopPropagation();
+      selectActiveCam(cam.id);
       try {
         const d = await api("/api/snapshot", { method: "POST", body: JSON.stringify({ cam: cam.id, label: "web" }) });
         toast("已拍照：" + d.capture.filename);
@@ -695,6 +697,7 @@ function buildCameraCards() {
 
     card.querySelector("[data-role='btnRec']").onclick = async (e) => {
       e.stopPropagation();
+      selectActiveCam(cam.id);
       const isRec = Boolean(cameraMap[cam.id]?.recording?.recording);
       try {
         if (!isRec) {
@@ -715,6 +718,7 @@ function buildCameraCards() {
 
     card.querySelector("[data-role='btnSleep']").onclick = async (e) => {
       e.stopPropagation();
+      selectActiveCam(cam.id);
       const curLabel = cameraMap[cam.id]?.label || cam.id;
       const isAsleep = Boolean(cameraMap[cam.id]?.device?.sleeping);
       try {
@@ -967,12 +971,23 @@ $("slZoomF").onchange = async () => {
   await setVendor({ zoom_factor: Number($("slZoomF").value) });
 };
 
+const AI_MODE_LABELS = { off: "关闭", human: "人像追踪", group: "群组多人", hand: "手部追踪" };
+
 async function setVendor(payload) {
   const reqCam = activeCamId;
+  const camLabel = cameraMap[reqCam]?.label || reqCam;
   try {
     const d = await api("/api/vendor/set", { method: "POST", body: JSON.stringify({ cam: reqCam, ...payload }) });
     if (reqCam === activeCamId) applyVendorUI(d.vendor);
-  } catch (e) { toast("硬件指令失败：" + e.message); }
+    if ("ai_mode" in payload) {
+      const actual = d.vendor?.ai_mode || payload.ai_mode;
+      toast(`${camLabel}：AI 模式已切换为 ${AI_MODE_LABELS[actual] || actual}`);
+    } else if ("hdr" in payload) {
+      toast(`${camLabel}：硬件 HDR 已${payload.hdr ? "开启" : "关闭"}`);
+    } else if ("mirror" in payload) {
+      toast(`${camLabel}：画面镜像已${payload.mirror ? "开启" : "关闭"}`);
+    }
+  } catch (e) { toast(`${camLabel} 硬件指令失败：` + e.message); }
 }
 
 function applyVendorUI(v) {
@@ -1258,8 +1273,16 @@ async function pollStatus() {
 
 window.addEventListener("keydown", (e) => {
   if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
-  if (e.key === "1" && cameras[0]) { selectActiveCam(cameras[0].id); toast("切换控制：" + cameras[0].label); return; }
-  if (e.key === "2" && cameras[1]) { selectActiveCam(cameras[1].id); toast("切换控制：" + cameras[1].label); return; }
+  if (e.key === "1") {
+    const target = cameraMap["cam1"] || cameras[0];
+    if (target) { selectActiveCam(target.id); toast("切换控制：" + target.label); }
+    return;
+  }
+  if (e.key === "2") {
+    const target = cameraMap["cam2"] || cameras[1];
+    if (target) { selectActiveCam(target.id); toast("切换控制：" + target.label); }
+    return;
+  }
   if (e.key === "ArrowLeft" || e.key === "a") { e.preventDefault(); stepPtz(-stepDeg, 0); }
   else if (e.key === "ArrowRight" || e.key === "d") { e.preventDefault(); stepPtz(stepDeg, 0); }
   else if (e.key === "ArrowUp" || e.key === "w") { e.preventDefault(); stepPtz(0, stepDeg); }

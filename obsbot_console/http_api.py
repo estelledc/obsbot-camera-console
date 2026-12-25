@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import atexit
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import mimetypes
 import os
 import re
@@ -53,7 +55,9 @@ def discover_camera_slots(cfg: ConsoleConfig) -> list[CameraSlotConfig]:
     valid_video_indices = set(valid_video_by_idx.keys())
     valid_audio_indices = {d["index"] for d in cap_devs.get("audio", [])}
     valid_usb_pairs = {(d["usb_bus"], d["usb_address"]) for d in usb_devs}
-    usb_by_bus = {d["usb_bus"]: d for d in usb_devs}
+    usb_by_bus: dict[int, list[dict[str, Any]]] = {}
+    for d in usb_devs:
+        usb_by_bus.setdefault(d["usb_bus"], []).append(d)
 
     count = max(len(obsbot_videos), len(usb_devs), len(cfg.cameras), 1)
     used_usb: set[tuple[int, int]] = set()
@@ -119,15 +123,16 @@ def discover_camera_slots(cfg: ConsoleConfig) -> list[CameraSlotConfig]:
         if slot.audio_index is not None and slot.audio_index >= 0:
             used_aidx.add(slot.audio_index)
 
-        # Prefer hardware-verified USB bus from the matched video device (prevents video/control mismatch)
+        # Prefer hardware-verified USB bus from the matched video device (supports multiple cameras on same hub/bus)
         hw_bus = cur_vdev.get("usb_bus") if cur_vdev else None
         if hw_bus is not None and hw_bus in usb_by_bus:
-            ud = usb_by_bus[hw_bus]
-            cand = (ud["usb_bus"], ud["usb_address"])
-            if cand not in used_usb:
-                slot.usb_bus = ud["usb_bus"]
-                slot.usb_address = ud["usb_address"]
-                slot.pid = ud["pid"]
+            for ud in usb_by_bus[hw_bus]:
+                cand = (ud["usb_bus"], ud["usb_address"])
+                if cand not in used_usb:
+                    slot.usb_bus = ud["usb_bus"]
+                    slot.usb_address = ud["usb_address"]
+                    slot.pid = ud["pid"]
+                    break
 
         pair = (slot.usb_bus, slot.usb_address)
         if (
@@ -150,6 +155,27 @@ def discover_camera_slots(cfg: ConsoleConfig) -> list[CameraSlotConfig]:
 
         slots.append(slot)
     return slots
+
+
+LOGGER = logging.getLogger("obsbot_console")
+
+
+def _setup_logging() -> None:
+    if LOGGER.handlers:
+        return
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.propagate = False
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    log_path = PROJECT_ROOT / "server.log"
+    try:
+        fh = RotatingFileHandler(str(log_path), maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
+        fh.setFormatter(fmt)
+        LOGGER.addHandler(fh)
+    except Exception:
+        pass
+    sh = logging.StreamHandler(sys.stderr)
+    sh.setFormatter(fmt)
+    LOGGER.addHandler(sh)
 
 
 class CameraUnit:
@@ -239,18 +265,23 @@ class ConsoleState:
         devs = list_capture_devices(self.cfg.resolved_ffmpeg())
         usb_devs = enumerate_obsbot_usb_devices(self.cfg.resolved_libusb(), self.cfg.vid)
         v_by_idx = {d["index"]: d for d in devs.get("video", [])}
-        usb_by_bus = {u["usb_bus"]: u for u in usb_devs}
+        usb_by_bus: dict[int, list[dict[str, Any]]] = {}
+        for u in usb_devs:
+            usb_by_bus.setdefault(u["usb_bus"], []).append(u)
+        used_usb: set[tuple[int, int]] = set()
         for cam in self.ordered_cameras():
             vdev = v_by_idx.get(cam.slot.video_index) if cam.slot.video_index is not None else None
             hw_bus = vdev.get("usb_bus") if vdev else None
             if hw_bus is not None and hw_bus in usb_by_bus:
-                ud = usb_by_bus[hw_bus]
-                if cam.slot.usb_bus != ud["usb_bus"] or cam.slot.usb_address != ud["usb_address"]:
-                    cam.slot.usb_bus = ud["usb_bus"]
-                    cam.slot.usb_address = ud["usb_address"]
-                    cam.slot.usb_serial = ""
-                    cam.uvc.rebind_usb(ud["usb_bus"], ud["usb_address"])
-                    cam.xu._sys_cache = None
+                ud = next((u for u in usb_by_bus[hw_bus] if (u["usb_bus"], u["usb_address"]) not in used_usb), None)
+                if ud is not None:
+                    used_usb.add((ud["usb_bus"], ud["usb_address"]))
+                    if cam.slot.usb_bus != ud["usb_bus"] or cam.slot.usb_address != ud["usb_address"]:
+                        cam.slot.usb_bus = ud["usb_bus"]
+                        cam.slot.usb_address = ud["usb_address"]
+                        cam.slot.usb_serial = ""
+                        cam.uvc.rebind_usb(ud["usb_bus"], ud["usb_address"])
+                        cam.xu._sys_cache = None
         save_config(self.cfg)
         return [c.status_dict() for c in self.ordered_cameras()]
 
@@ -317,7 +348,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         msg = format % args
         if '"GET /api/status HTTP/' in msg and '" 200 ' in msg:
             return
-        sys.stderr.write(f"[http] {self.address_string()} - {msg}\n")
+        LOGGER.info("[http] %s - %s", self.address_string(), msg)
 
     @property
     def st(self) -> ConsoleState:
@@ -562,8 +593,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
             self._send_json({"ok": False, "error": f"Not found: {path}"}, 404)
         except (ValueError, KeyError, TypeError) as exc:
+            LOGGER.warning("HTTP %s %s -> 400: %s", self.command, path, exc)
             self._send_json({"ok": False, "error": str(exc)}, 400)
         except (UVCError, RuntimeError) as exc:
+            LOGGER.warning("HTTP %s %s -> 500: %s", self.command, path, exc)
             self._send_json({"ok": False, "error": str(exc)}, 500)
 
     def do_POST(self) -> None:
@@ -737,6 +770,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 cam = self._resolve_cam(query, body)
                 applied: dict[str, Any] = {}
                 if "ai_mode" in body:
+                    if str(body["ai_mode"]).strip().lower() not in ("off", "0"):
+                        cam.xu.ensure_awake()
                     applied["ai_mode"] = cam.xu.set_ai_mode(body["ai_mode"])
                 if "sleep" in body:
                     applied["sleep"] = cam.xu.set_sleep(bool(body["sleep"]))
@@ -965,8 +1000,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
             self._send_json({"ok": False, "error": f"Not found: {path}"}, 404)
         except (ValueError, KeyError, TypeError) as exc:
+            LOGGER.warning("HTTP %s %s -> 400: %s", self.command, path, exc)
             self._send_json({"ok": False, "error": str(exc)}, 400)
         except (UVCError, RuntimeError) as exc:
+            LOGGER.warning("HTTP %s %s -> 500: %s", self.command, path, exc)
             self._send_json({"ok": False, "error": str(exc)}, 500)
 
     def do_DELETE(self) -> None:
@@ -1005,12 +1042,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    _setup_logging()
     cfg = load_config()
     state = ConsoleState(cfg)
     atexit.register(state.shutdown)
     httpd = ConsoleHTTPServer((cfg.listen_host, cfg.listen_port), ConsoleHandler, state)
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
+        LOGGER.info("Received signal %s, shutting down...", _signum)
         # Never acquire locks or join threads inside a signal handler; shut down from a helper thread.
         threading.Thread(target=httpd.shutdown, name="obsbot-sig-shutdown", daemon=True).start()
 
@@ -1018,18 +1057,18 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _handle_sig)
 
     url = f"http://{cfg.listen_host}:{cfg.listen_port}"
-    print(f"OBSBOT Camera Console listening on {url}", flush=True)
-    print(f"  ffmpeg : {cfg.resolved_ffmpeg()}", flush=True)
-    print(f"  libusb : {cfg.resolved_libusb()}", flush=True)
+    LOGGER.info("OBSBOT Camera Console listening on %s", url)
+    LOGGER.info("  ffmpeg : %s", cfg.resolved_ffmpeg())
+    LOGGER.info("  libusb : %s", cfg.resolved_libusb())
     for c in state.ordered_cameras():
-        print(
-            f"  camera : {c.slot.id} ({c.slot.label}) "
-            f"video={c.slot.video_index} audio={c.slot.audio_index} "
-            f"usb=bus:{c.slot.usb_bus}/addr:{c.slot.usb_address} quality={c.slot.quality}",
-            flush=True,
+        LOGGER.info(
+            "  camera : %s (%s) video=%s dev_id=%s audio=%s usb=bus:%s/addr:%s quality=%s",
+            c.slot.id, c.slot.label, c.slot.video_index, c.slot.video_device_id,
+            c.slot.audio_index, c.slot.usb_bus, c.slot.usb_address, c.slot.quality,
         )
     try:
         httpd.serve_forever()
     finally:
         state.shutdown()
+        LOGGER.info("OBSBOT Camera Console stopped.")
     return 0

@@ -63,7 +63,7 @@ case "${1:-start}" in
       exit 0
     fi
     if [[ "$DAEMON" -eq 1 ]]; then
-      nohup python3 "$DIR/server.py" >>"$LOG_FILE" 2>&1 &
+      nohup python3 "$DIR/server.py" >/dev/null 2>&1 &
       echo $! >"$PID_FILE"
       sleep 0.6
       echo "started daemon (pid $(cat "$PID_FILE")) at $URL"

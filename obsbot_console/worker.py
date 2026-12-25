@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from .config import CameraSlotConfig, ConsoleConfig
 from .platform_media import (
@@ -57,6 +57,7 @@ class StreamMjpegWorker:
         self._stop_event = threading.Event()
         self._gen: int = 0
         self._subscribers = 0
+        self._frame_sinks: list[Callable[[bytes], None]] = []
         self._last_client_ts = 0.0
         self._frame: bytes = b""
         self._frame_seq: int = 0
@@ -183,6 +184,16 @@ class StreamMjpegWorker:
         with self._lock:
             self._subscribers = max(0, self._subscribers - 1)
             self._last_client_ts = time.time()
+
+    def add_frame_sink(self, sink: Callable[[bytes], None]) -> None:
+        with self._lock:
+            if sink not in self._frame_sinks:
+                self._frame_sinks.append(sink)
+
+    def remove_frame_sink(self, sink: Callable[[bytes], None]) -> None:
+        with self._lock:
+            if sink in self._frame_sinks:
+                self._frame_sinks.remove(sink)
 
     def wait_next_frame(self, last_seq: int, timeout: float = 5.0) -> tuple[int, bytes]:
         with self._cond:
@@ -366,7 +377,13 @@ class StreamMjpegWorker:
                             self._fps_est = win_frames / dt
                             win_start = now
                             win_frames = 0
+                        sinks = list(self._frame_sinks)
                         self._cond.notify_all()
+                    for sink in sinks:
+                        try:
+                            sink(frame)
+                        except Exception:
+                            pass
         except Exception as exc:
             with self._lock:
                 self._last_error = str(exc)

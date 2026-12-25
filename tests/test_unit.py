@@ -231,6 +231,18 @@ class TestUnit(unittest.TestCase):
             if tmp_cfg.exists():
                 tmp_cfg.unlink()
 
+    def test_worker_frame_sink_registration(self) -> None:
+        from obsbot_console.worker import StreamMjpegWorker
+
+        w = StreamMjpegWorker(ConsoleConfig())
+        seen: list[bytes] = []
+        cb = seen.append
+        w.add_frame_sink(cb)
+        w.add_frame_sink(cb)  # idempotent
+        self.assertEqual(len(w._frame_sinks), 1)
+        w.remove_frame_sink(cb)
+        self.assertEqual(len(w._frame_sinks), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
