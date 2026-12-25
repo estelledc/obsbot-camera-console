@@ -144,12 +144,36 @@
     padding: 2px 7px; border-radius: 5px; font-size: 11.5px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
+  .hud span.ai-on {
+    background: rgba(14, 165, 233, .28);
+    border-color: rgba(56, 189, 248, .75);
+    color: #e0f2fe;
+    font-weight: 600;
+  }
   .placeholder { color: var(--muted); text-align: center; padding: 18px; font-size: 13px; }
   .cam-foot {
-    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-    padding: 7px 10px;
+    display: flex; flex-direction: column; gap: 6px;
+    padding: 8px 10px;
     border-top: 1px solid var(--border);
     background: var(--panel);
+  }
+  .cam-foot-row {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }
+  button.feature-btn {
+    border-color: rgba(56, 189, 248, .55);
+    background: rgba(14, 165, 233, .14);
+    color: #bae6fd;
+    font-weight: 600;
+  }
+  button.feature-btn:hover {
+    border-color: var(--accent);
+    background: rgba(14, 165, 233, .26);
+  }
+  button.feature-btn.primary {
+    background: #0ea5e9;
+    border-color: #0ea5e9;
+    color: #04131c;
   }
   .hint-bar {
     margin-top: 8px; color: var(--muted); font-size: 12px;
@@ -211,6 +235,8 @@
 <header>
   <span class="brand">OBSBOT Console</span>
   <div id="camPills" class="row"></div>
+  <button id="btnHandAll" class="feature-btn" title="一键给全部相机开启/关闭手部追踪">双路手部追踪</button>
+  <button id="btnCenterAll" class="feature-btn" title="一键将全部相机云台回中并重置变焦">全部复位</button>
   <span class="spacer"></span>
   <div class="seg" id="viewModeSeg" title="视图布局">
     <button data-mode="split" class="active">并排</button>
@@ -232,7 +258,7 @@
   <div>
     <div id="stages" class="stages mode-split"></div>
     <div class="hint-bar">
-      <span>快捷键：<b>1 / 2</b> 切机位 · 方向键 / WASD 控云台 · +/- 变焦 · 0 回中 · Space 拍照</span>
+      <span>快捷键：<b>1 / 2</b> 切机位 · <b>H</b> 手部追踪 · <b>0 / R</b> 回中复位 · 方向键 / WASD 控云台 · +/- 变焦 · Space 拍照</span>
       <span id="sleepHint"></span>
     </div>
   </div>
@@ -631,18 +657,25 @@ function buildCameraCards() {
         <div class="hud">
           <span data-role="hudPtz">PAN 0° | TILT 0° | Z0</span>
           <span data-role="hudFps">FPS --</span>
+          <span data-role="hudAi" style="display:none">AI --</span>
         </div>
       </div>
       <div class="cam-foot">
-        <button class="sm primary" data-role="btnStream">开启预览</button>
-        <button class="sm" data-role="btnSnap">拍照</button>
-        <button class="sm" data-role="btnRec">录像</button>
-        <button class="sm" data-role="btnSleep">休眠</button>
-        <select class="sm" data-role="selQuality" title="该路预览与录像分辨率">
-          ${QUALITY_OPTIONS.map(([v, l]) => `<option value="${v}">${l}</option>`).join("")}
-        </select>
-        <select class="sm" data-role="selVideo" title="绑定 AVFoundation 视频源" style="max-width:150px"></select>
-        <select class="sm" data-role="selAudio" title="绑定 AVFoundation 麦克风" style="max-width:140px"></select>
+        <div class="cam-foot-row">
+          <button class="sm feature-btn" data-role="btnHand" title="一键开启/关闭该机位手部追踪">手部追踪</button>
+          <button class="sm feature-btn" data-role="btnCenter" title="一键将该机位云台回中并重置变焦">回中复位</button>
+          <button class="sm primary" data-role="btnStream">开启预览</button>
+          <button class="sm" data-role="btnSnap">拍照</button>
+          <button class="sm" data-role="btnRec">录像</button>
+          <button class="sm" data-role="btnSleep">休眠</button>
+        </div>
+        <div class="cam-foot-row">
+          <select class="sm" data-role="selQuality" title="该路预览与录像分辨率">
+            ${QUALITY_OPTIONS.map(([v, l]) => `<option value="${v}">${l}</option>`).join("")}
+          </select>
+          <select class="sm" data-role="selVideo" title="绑定视频源" style="max-width:165px"></select>
+          <select class="sm" data-role="selAudio" title="绑定麦克风" style="max-width:140px"></select>
+        </div>
       </div>
     `;
 
@@ -671,6 +704,32 @@ function buildCameraCards() {
         const d = await api("/api/cameras/identify", { method: "POST", body: JSON.stringify({ cam: cam.id }) });
         toast(d.busy ? `${cameraMap[cam.id]?.label || cam.id} 正在闪灯中...` : `已闪烁 ${cameraMap[cam.id]?.label || cam.id} 指示灯`);
       } catch (err) { toast("闪灯失败：" + err.message); }
+    };
+
+    card.querySelector("[data-role='btnHand']").onclick = async (e) => {
+      e.stopPropagation();
+      selectActiveCam(cam.id);
+      const curLabel = cameraMap[cam.id]?.label || cam.id;
+      const isHand = cameraMap[cam.id]?.device?.ai_mode === "hand";
+      const nextMode = isHand ? "off" : "hand";
+      try {
+        const d = await api("/api/vendor/set", { method: "POST", body: JSON.stringify({ cam: cam.id, ai_mode: nextMode }) });
+        if (cam.id === activeCamId) applyVendorUI(d.vendor);
+        toast(nextMode === "hand" ? `${curLabel}：已开启手部追踪` : `${curLabel}：已关闭手部追踪`);
+        pollStatus();
+      } catch (err) { toast(`${curLabel} 手部追踪切换失败：` + err.message); }
+    };
+
+    card.querySelector("[data-role='btnCenter']").onclick = async (e) => {
+      e.stopPropagation();
+      selectActiveCam(cam.id);
+      const curLabel = cameraMap[cam.id]?.label || cam.id;
+      try {
+        const d = await api("/api/ptz/center", { method: "POST", body: JSON.stringify({ cam: cam.id, reset_zoom: true }) });
+        if (cam.id === activeCamId) updatePtzUI(d.ptz);
+        toast(`${curLabel}：已回中并复位变焦`);
+        pollStatus();
+      } catch (err) { toast(`${curLabel} 复位失败：` + err.message); }
     };
 
     card.querySelector("[data-role='btnStream']").onclick = async (e) => {
@@ -838,6 +897,24 @@ function updateCameraCardUI(cam) {
   btnSleep.textContent = asleep ? "唤醒" : "休眠";
   btnSleep.className = asleep ? "sm primary" : "sm";
 
+  const aiMode = cam.device.ai_mode;
+  const isHand = aiMode === "hand";
+  const btnHand = card.querySelector("[data-role='btnHand']");
+  if (btnHand) {
+    btnHand.textContent = isHand ? "手部追踪 ✓" : "手部追踪";
+    btnHand.className = isHand ? "sm feature-btn primary" : "sm feature-btn";
+  }
+  const hudAi = card.querySelector("[data-role='hudAi']");
+  if (hudAi) {
+    if (aiMode && aiMode !== "off") {
+      hudAi.textContent = "AI: " + (AI_MODE_LABELS[aiMode] || aiMode);
+      hudAi.className = "ai-on";
+      hudAi.style.display = "inline-block";
+    } else {
+      hudAi.style.display = "none";
+    }
+  }
+
   const pillDot = document.querySelector(`[data-pill-dot="${cam.id}"]`);
   if (pillDot) pillDot.className = "dot " + (isRec ? "rec" : (cam.device.connected ? "ok" : "err"));
   const pillLbl = document.querySelector(`[data-pill-label="${cam.id}"]`);
@@ -859,6 +936,29 @@ window.addEventListener("beforeunload", () => {
     img.src = "";
   });
 });
+
+$("btnHandAll").onclick = async () => {
+  const allHand = cameras.length > 0 && cameras.every(c => c.device && c.device.ai_mode === "hand");
+  const targetMode = allHand ? "off" : "hand";
+  try {
+    await Promise.all(cameras.map(c =>
+      api("/api/vendor/set", { method: "POST", body: JSON.stringify({ cam: c.id, ai_mode: targetMode }) })
+    ));
+    toast(targetMode === "hand" ? "已为全部相机开启手部追踪" : "已关闭全部相机的手部追踪");
+    pollStatus();
+    loadVendor();
+  } catch (e) { toast("批量切换手部追踪失败：" + e.message); }
+};
+
+$("btnCenterAll").onclick = async () => {
+  try {
+    await Promise.all(cameras.map(c =>
+      api("/api/ptz/center", { method: "POST", body: JSON.stringify({ cam: c.id, reset_zoom: true }) })
+    ));
+    toast("已将全部相机云台回中并复位变焦");
+    pollStatus();
+  } catch (e) { toast("全部复位失败：" + e.message); }
+};
 
 $("btnSwapOrder").onclick = async () => {
   try {
@@ -1313,6 +1413,10 @@ async function pollStatus() {
     $("btnRecAll").textContent = anyRec ? "全部停录" : (cameras.length > 1 ? "双路同录" : "开始录像");
     $("btnRecAll").className = anyRec ? "danger" : "";
 
+    const allHand = cameras.length > 0 && cameras.every(c => c.device && c.device.ai_mode === "hand");
+    $("btnHandAll").textContent = allHand ? "手部追踪 ✓（全开）" : (cameras.length > 1 ? "双路手部追踪" : "手部追踪");
+    $("btnHandAll").className = allHand ? "feature-btn primary" : "feature-btn";
+
     const active = cameraMap[activeCamId];
     if (active) {
       updatePtzUI(active.device && active.device.ptz);
@@ -1348,7 +1452,12 @@ window.addEventListener("keydown", (e) => {
   else if (e.key === "ArrowDown" || e.key === "s") { e.preventDefault(); stepPtz(0, -stepDeg); }
   else if (e.key === "+" || e.key === "=") { e.preventDefault(); stepPtz(0, 0, 1); }
   else if (e.key === "-") { e.preventDefault(); stepPtz(0, 0, -1); }
-  else if (e.key === "0") { e.preventDefault(); centerPtz(false); }
+  else if (e.key === "0" || e.key === "r" || e.key === "R") { e.preventDefault(); centerPtz(true); }
+  else if (e.key === "h" || e.key === "H") {
+    e.preventDefault();
+    const isHand = cameraMap[activeCamId]?.device?.ai_mode === "hand";
+    setVendor({ ai_mode: isHand ? "off" : "hand" });
+  }
   else if (e.key === " ") {
     e.preventDefault();
     api("/api/snapshot", { method: "POST", body: JSON.stringify({ cam: activeCamId, label: "web" }) })

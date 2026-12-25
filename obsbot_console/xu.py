@@ -166,6 +166,17 @@ class OBSBOTVendorController:
             except UVCError:
                 return None
 
+    def get_quick_status(self) -> dict[str, Any]:
+        """Single-packet read of sleep + ai_mode for fast status polling."""
+        with self._lock:
+            try:
+                raw = self._xu_get(SEL_STATUS)
+                sleeping = bool(raw[2]) if len(raw) >= 3 else None
+                ai_mode = AI_MODES.get(raw[24], str(raw[24])) if len(raw) > 24 else None
+                return {"sleeping": sleeping, "ai_mode": ai_mode}
+            except UVCError:
+                return {"sleeping": None, "ai_mode": None}
+
     def ensure_awake(self) -> bool:
         """Wake camera if currently in hardware sleep. Returns True if wake was sent."""
         if self.is_sleeping():

@@ -214,7 +214,13 @@ class CameraUnit:
 
     def status_dict(self) -> dict[str, Any]:
         info = self.uvc.probe_device_info()
-        info["sleeping"] = self.xu.is_sleeping() if info.get("connected") else None
+        if info.get("connected"):
+            qs = self.xu.get_quick_status()
+            info["sleeping"] = qs["sleeping"]
+            info["ai_mode"] = qs["ai_mode"]
+        else:
+            info["sleeping"] = None
+            info["ai_mode"] = None
         if info.get("connected") and not self.slot.usb_serial:
             try:
                 sn = self.xu.get_system_info().get("serial") or ""
