@@ -42,7 +42,9 @@ class TestUnit(unittest.TestCase):
         cfg = ConsoleConfig()
         self.assertEqual(cfg.listen_host, "127.0.0.1")
         self.assertEqual(cfg.listen_port, 8766)
-        self.assertEqual(cfg.quality_spec()["width"], 1920)
+        self.assertEqual(cfg.quality, "720p30")
+        self.assertEqual(cfg.quality_spec()["width"], 1280)
+        self.assertEqual(cfg.quality_spec()["fps"], 30)
 
     def test_presets_roundtrip(self) -> None:
         tmp = ROOT / "tests" / "_tmp_presets.json"

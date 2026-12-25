@@ -53,7 +53,8 @@ def discover_camera_slots(cfg: ConsoleConfig) -> list[CameraSlotConfig]:
     valid_video_by_idx = {d["index"]: d for d in cap_devs.get("video", [])}
     valid_video_by_id = {str(d.get("device_id") or ""): d for d in cap_devs.get("video", []) if d.get("device_id")}
     valid_video_indices = set(valid_video_by_idx.keys())
-    valid_audio_indices = {d["index"] for d in cap_devs.get("audio", [])}
+    valid_audio_by_idx = {d["index"]: d for d in cap_devs.get("audio", [])}
+    valid_audio_indices = set(valid_audio_by_idx.keys())
     valid_usb_pairs = {(d["usb_bus"], d["usb_address"]) for d in usb_devs}
     usb_by_bus: dict[int, list[dict[str, Any]]] = {}
     for d in usb_devs:
@@ -80,8 +81,8 @@ def discover_camera_slots(cfg: ConsoleConfig) -> list[CameraSlotConfig]:
                 pid=cfg.pid,
                 video_device_name=cfg.video_device_name,
                 audio_device_name=cfg.audio_device_name,
-                quality="720p30" if count > 1 else cfg.quality,
-                mjpeg_quality=4 if count > 1 else cfg.mjpeg_quality,
+                quality="720p30",
+                mjpeg_quality=4,
             )
 
         # Prefer stable hardware device_id (macOS uniqueID / Linux /dev/videoN) over shifting index
@@ -94,8 +95,10 @@ def discover_camera_slots(cfg: ConsoleConfig) -> list[CameraSlotConfig]:
         if cur_vdev is None and slot.video_index is not None:
             cur_vdev = valid_video_by_idx.get(slot.video_index)
         cur_vname = cur_vdev["name"] if cur_vdev else ""
-        stale_screen = ("capture screen" in cur_vname.lower()) and any(vd["index"] not in used_vidx for vd in obsbot_videos)
-        if slot.video_index not in valid_video_indices or slot.video_index in used_vidx or stale_screen:
+        stale_non_obsbot = ("obsbot" not in cur_vname.lower()) and any(
+            vd["index"] not in used_vidx for vd in obsbot_videos
+        )
+        if slot.video_index not in valid_video_indices or slot.video_index in used_vidx or stale_non_obsbot:
             slot.video_index = None
             slot.video_device_id = ""
             cur_vdev = None
@@ -111,8 +114,18 @@ def discover_camera_slots(cfg: ConsoleConfig) -> list[CameraSlotConfig]:
         if slot.video_index is not None:
             used_vidx.add(slot.video_index)
 
-        if slot.audio_index != -1 and (
-            slot.audio_index not in valid_audio_indices or slot.audio_index in used_aidx
+        # Always auto-select an OBSBOT microphone (never leave muted/-1 or stuck on iPhone/non-OBSBOT mic)
+        cur_adev = valid_audio_by_idx.get(slot.audio_index) if slot.audio_index is not None else None
+        cur_aname = cur_adev["name"] if cur_adev else ""
+        stale_non_obsbot_audio = ("obsbot" not in cur_aname.lower()) and any(
+            ad["index"] not in used_aidx for ad in obsbot_audios
+        )
+        if (
+            slot.audio_index is None
+            or slot.audio_index < 0
+            or slot.audio_index not in valid_audio_indices
+            or slot.audio_index in used_aidx
+            or stale_non_obsbot_audio
         ):
             slot.audio_index = None
             for ad in obsbot_audios:
@@ -120,6 +133,13 @@ def discover_camera_slots(cfg: ConsoleConfig) -> list[CameraSlotConfig]:
                     slot.audio_index = ad["index"]
                     slot.audio_device_name = ad["name"]
                     break
+            if slot.audio_index is None and obsbot_audios:
+                slot.audio_index = obsbot_audios[0]["index"]
+                slot.audio_device_name = obsbot_audios[0]["name"]
+            elif slot.audio_index is None and cap_devs.get("audio"):
+                first_a = cap_devs["audio"][0]
+                slot.audio_index = first_a["index"]
+                slot.audio_device_name = first_a["name"]
         if slot.audio_index is not None and slot.audio_index >= 0:
             used_aidx.add(slot.audio_index)
 
@@ -328,12 +348,12 @@ class ConsoleState:
             return [c.status_dict() for c in self.ordered_cameras()]
 
     def _init_cameras(self) -> None:
-        prev_pairs = [(s.id, s.video_index, s.usb_bus, s.usb_address) for s in self.cfg.cameras]
+        prev_pairs = [(s.id, s.video_index, s.video_device_id, s.audio_index, s.usb_bus, s.usb_address) for s in self.cfg.cameras]
         slots = discover_camera_slots(self.cfg)
         self.camera_order = [s.id for s in slots]
         self.cameras = {s.id: CameraUnit(self.cfg, s, occurrence=idx) for idx, s in enumerate(slots)}
         self.cfg.cameras = slots
-        new_pairs = [(s.id, s.video_index, s.usb_bus, s.usb_address) for s in slots]
+        new_pairs = [(s.id, s.video_index, s.video_device_id, s.audio_index, s.usb_bus, s.usb_address) for s in slots]
         if DEFAULT_CONFIG_PATH.exists() and prev_pairs and prev_pairs != new_pairs:
             try:
                 save_config(self.cfg)

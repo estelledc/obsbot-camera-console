@@ -141,8 +141,8 @@ class ConsoleConfig:
     pid: int = 0xFEFF
     video_device_name: str = "OBSBOT Tiny SE StreamCamera"
     audio_device_name: str = "OBSBOT Tiny SE Microphone"
-    quality: str = "1080p30"
-    mjpeg_quality: int = 3
+    quality: str = "720p30"
+    mjpeg_quality: int = 4
     idle_stop_sec: int = 20
     ffmpeg_bin: str = ""
     libusb_path: str = ""
@@ -158,7 +158,7 @@ class ConsoleConfig:
         return self.libusb_path or find_libusb()
 
     def quality_spec(self) -> dict[str, Any]:
-        return QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS["1080p30"])
+        return QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS["720p30"])
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -669,14 +669,9 @@ function buildCameraCards() {
           <button class="sm primary" data-role="btnStream">开启预览</button>
           <button class="sm" data-role="btnSnap">拍照</button>
           <button class="sm" data-role="btnRec">录像</button>
-          <button class="sm" data-role="btnSleep">休眠</button>
-        </div>
-        <div class="cam-foot-row">
           <select class="sm" data-role="selQuality" title="该路预览与录像分辨率">
             ${QUALITY_OPTIONS.map(([v, l]) => `<option value="${v}">${l}</option>`).join("")}
           </select>
-          <select class="sm" data-role="selVideo" title="绑定视频源" style="max-width:165px"></select>
-          <select class="sm" data-role="selAudio" title="绑定麦克风" style="max-width:140px"></select>
         </div>
       </div>
     `;
@@ -789,18 +784,6 @@ function buildCameraCards() {
       } catch (err) { toast("录像失败：" + err.message); }
     };
 
-    card.querySelector("[data-role='btnSleep']").onclick = async (e) => {
-      e.stopPropagation();
-      selectActiveCam(cam.id);
-      const curLabel = cameraMap[cam.id]?.label || cam.id;
-      const isAsleep = Boolean(cameraMap[cam.id]?.device?.sleeping);
-      try {
-        await api("/api/vendor/set", { method: "POST", body: JSON.stringify({ cam: cam.id, sleep: !isAsleep }) });
-        toast(!isAsleep ? `${curLabel} 已休眠` : `${curLabel} 已唤醒`);
-        pollStatus();
-      } catch (err) { toast("操作失败：" + err.message); }
-    };
-
     card.querySelector("[data-role='selQuality']").onchange = async (e) => {
       selectActiveCam(cam.id);
       const q = e.target.value;
@@ -808,26 +791,6 @@ function buildCameraCards() {
         await api("/api/stream/quality", { method: "POST", body: JSON.stringify({ cam: cam.id, quality: q }) });
         toast(`${cameraMap[cam.id]?.label || cam.id} 画质已切换为 ${q}`);
       } catch (err) { toast("切换画质失败：" + err.message); }
-    };
-
-    card.querySelector("[data-role='selVideo']").onchange = async (e) => {
-      selectActiveCam(cam.id);
-      const vidx = Number(e.target.value);
-      try {
-        await api("/api/cameras/config", { method: "POST", body: JSON.stringify({ cam: cam.id, video_index: vidx }) });
-        toast(`${cameraMap[cam.id]?.label || cam.id} 已绑定视频源 [${vidx}]`);
-        pollStatus();
-      } catch (err) { toast("绑定失败：" + err.message); }
-    };
-
-    card.querySelector("[data-role='selAudio']").onchange = async (e) => {
-      selectActiveCam(cam.id);
-      const aidx = Number(e.target.value);
-      try {
-        await api("/api/cameras/config", { method: "POST", body: JSON.stringify({ cam: cam.id, audio_index: aidx }) });
-        toast(aidx === -1 ? `${cameraMap[cam.id]?.label || cam.id} 已静音（不录麦）` : `${cameraMap[cam.id]?.label || cam.id} 已绑定麦克风 [${aidx}]`);
-        pollStatus();
-      } catch (err) { toast("绑定失败：" + err.message); }
     };
 
     container.appendChild(card);
@@ -903,11 +866,6 @@ function updateCameraCardUI(cam) {
   const btnRec = card.querySelector("[data-role='btnRec']");
   btnRec.textContent = isRec ? "停录" : "录像";
   btnRec.className = isRec ? "sm danger" : "sm";
-
-  const btnSleep = card.querySelector("[data-role='btnSleep']");
-  const asleep = Boolean(cam.device.sleeping);
-  btnSleep.textContent = asleep ? "唤醒" : "休眠";
-  btnSleep.className = asleep ? "sm primary" : "sm";
 
   const aiMode = cam.device.ai_mode;
   const isHand = aiMode === "hand";
@@ -1074,12 +1032,7 @@ function updatePtzUI(ptz) {
 }
 
 function updateSleepHint(cam) {
-  if (!cam) return;
-  if (cam.device.sleeping) {
-    $("sleepHint").textContent = `${cam.label} 当前处于硬件休眠态（点击「唤醒」或任意云台按键即可自动唤醒）`;
-  } else {
-    $("sleepHint").textContent = "";
-  }
+  $("sleepHint").textContent = "";
 }
 
 async function stepPtz(dpan, dtilt, dzoom = 0) {
