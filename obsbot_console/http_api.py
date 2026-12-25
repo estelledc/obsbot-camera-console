@@ -246,7 +246,80 @@ class ConsoleState:
         self.shutting_down = False
         self._shutdown_lock = threading.Lock()
         self._state_lock = threading.RLock()
+        self._last_usb_sig: tuple[tuple[int, int, int, int], ...] = ()
         self._init_cameras()
+        self._start_hotplug_monitor()
+
+    def _usb_signature(self) -> tuple[tuple[int, int, int, int], ...]:
+        try:
+            devs = enumerate_obsbot_usb_devices(self.cfg.resolved_libusb(), self.cfg.vid)
+            return tuple((d["vid"], d["pid"], d["usb_bus"], d["usb_address"]) for d in devs)
+        except Exception:
+            return ()
+
+    def _start_hotplug_monitor(self) -> None:
+        self._last_usb_sig = self._usb_signature()
+
+        def _monitor() -> None:
+            while not self.shutting_down:
+                time.sleep(2.5)
+                if self.shutting_down:
+                    break
+                sig = self._usb_signature()
+                if sig != self._last_usb_sig:
+                    LOGGER.info("USB hot-plug change detected: %s -> %s", self._last_usb_sig, sig)
+                    self._last_usb_sig = sig
+                    # Give OS (macOS CoreMediaIO / Linux udev) a moment to finish video device registration
+                    time.sleep(1.0)
+                    if not self.shutting_down:
+                        try:
+                            self.reconcile_cameras()
+                        except Exception as exc:
+                            LOGGER.warning("Hot-plug reconcile failed: %s", exc)
+
+        threading.Thread(target=_monitor, name="obsbot-hotplug-monitor", daemon=True).start()
+
+    def reconcile_cameras(self) -> list[dict[str, Any]]:
+        """Re-scan capture & USB devices and hot-bind newly plugged or moved cameras without restart."""
+        with self._state_lock:
+            new_slots = discover_camera_slots(self.cfg)
+            self._last_usb_sig = self._usb_signature()
+            changed_any = False
+            for idx, slot in enumerate(new_slots):
+                existing = self.cameras.get(slot.id)
+                if existing is None:
+                    self.cameras[slot.id] = CameraUnit(self.cfg, slot, occurrence=idx)
+                    if slot.id not in self.camera_order:
+                        self.camera_order.append(slot.id)
+                    changed_any = True
+                    LOGGER.info(
+                        "Hot-added camera %s: video=%s dev_id=%s usb=%s:%s",
+                        slot.id, slot.video_index, slot.video_device_id, slot.usb_bus, slot.usb_address,
+                    )
+                else:
+                    old = existing.slot
+                    usb_changed = (old.usb_bus != slot.usb_bus or old.usb_address != slot.usb_address)
+                    vid_changed = (old.video_index != slot.video_index or old.video_device_id != slot.video_device_id)
+                    if usb_changed or vid_changed or old.audio_index != slot.audio_index:
+                        changed_any = True
+                    existing.slot = slot
+                    existing.worker.slot = slot
+                    existing.media.slot = slot
+                    if usb_changed:
+                        existing.slot.usb_serial = ""
+                        existing.uvc.rebind_usb(slot.usb_bus, slot.usb_address)
+                        existing.xu._sys_cache = None
+                    if vid_changed and existing.worker.status()["subscribers"] > 0:
+                        existing.worker.restart()
+                    elif not existing.worker.status()["running"] and existing.worker.status()["subscribers"] > 0 and slot.video_index is not None:
+                        existing.worker.start()
+            self.cfg.cameras = [self.cameras[cid].slot for cid in self.camera_order if cid in self.cameras]
+            if changed_any and DEFAULT_CONFIG_PATH.exists():
+                try:
+                    save_config(self.cfg)
+                except Exception:
+                    pass
+            return [c.status_dict() for c in self.ordered_cameras()]
 
     def _init_cameras(self) -> None:
         prev_pairs = [(s.id, s.video_index, s.usb_bus, s.usb_address) for s in self.cfg.cameras]
@@ -712,6 +785,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
             if path == "/api/cameras/sync-usb":
                 cams = self.st.sync_usb_from_hardware()
+                self._send_json({"ok": True, "cameras": cams})
+                return
+
+            if path == "/api/cameras/rescan":
+                cams = self.st.reconcile_cameras()
                 self._send_json({"ok": True, "cameras": cams})
                 return
 

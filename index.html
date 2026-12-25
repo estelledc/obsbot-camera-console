@@ -218,6 +218,7 @@
     <button data-mode="single">单路</button>
   </div>
   <button id="btnSwapOrder" style="display:none" title="互换左右画面位置">互换左右</button>
+  <button id="btnRescan" title="重新扫描新插入或热插拔的摄像头">刷新设备</button>
   <button id="btnSwapUsb" style="display:none" title="按硬件 USB 总线自动对齐画面与云台控制">自动对齐</button>
   <button id="btnStartAll" class="primary">全部开启</button>
   <button id="btnStopAll">全部停止</button>
@@ -867,6 +868,21 @@ $("btnSwapOrder").onclick = async () => {
   } catch (e) { toast("互换失败：" + e.message); }
 };
 
+$("btnRescan").onclick = async () => {
+  try {
+    toast("正在重新扫描摄像头...");
+    await api("/api/cameras/rescan", { method: "POST", body: "{}" });
+    await loadDevices();
+    await pollStatus();
+    for (const c of cameras) {
+      if (c.device && c.device.connected && streamEnabled[c.id] !== false) {
+        setCamStreamUI(c.id, true, true);
+      }
+    }
+    toast(`扫描完成：发现 ${cameras.length} 路机位`);
+  } catch (e) { toast("扫描失败：" + e.message); }
+};
+
 $("btnSwapUsb").onclick = async () => {
   try {
     await api("/api/cameras/sync-usb", { method: "POST", body: "{}" });
@@ -1262,11 +1278,13 @@ async function loadDevices() {
 }
 
 let polling = false;
+let lastDeviceSig = "";
 async function pollStatus() {
   if (polling) return;
   polling = true;
   try {
     const d = await api("/api/status");
+    const prevConnected = Object.fromEntries(cameras.map(c => [c.id, Boolean(c.device && c.device.connected)]));
     cameras = d.cameras || [];
     cameraMap = {};
     for (const c of cameras) cameraMap[c.id] = c;
@@ -1276,8 +1294,19 @@ async function pollStatus() {
     if (d.view_mode && !initialStreamsStarted) {
       viewMode = d.view_mode;
     }
+    const devSig = cameras.map(c => `${c.id}:${c.slot.video_device_id}:${c.device.connected}`).join("|");
+    if (devSig !== lastDeviceSig) {
+      lastDeviceSig = devSig;
+      loadDevices();
+    }
     buildCameraCards();
-    for (const c of cameras) updateCameraCardUI(c);
+    for (const c of cameras) {
+      updateCameraCardUI(c);
+      // Auto-start stream when a camera hot-plugs from disconnected -> connected
+      if (initialStreamsStarted && !prevConnected[c.id] && c.device && c.device.connected && streamEnabled[c.id] !== false) {
+        setCamStreamUI(c.id, true, true);
+      }
+    }
     populateDeviceSelects();
 
     const anyRec = cameras.some(c => c.recording && c.recording.recording);
