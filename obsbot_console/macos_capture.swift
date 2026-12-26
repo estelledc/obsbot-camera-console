@@ -33,6 +33,26 @@ guard !uniqueID.isEmpty else {
     exit(2)
 }
 
+// Verify macOS Camera TCC permission before opening AVCaptureSession; otherwise AVFoundation
+// silently delivers 0 frames with no error when launched from an unapproved terminal app.
+let authStatus = AVCaptureDevice.authorizationStatus(for: .video)
+if authStatus == .notDetermined {
+    let sem = DispatchSemaphore(value: 0)
+    var granted = false
+    AVCaptureDevice.requestAccess(for: .video) { ok in
+        granted = ok
+        sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 15.0)
+    if !granted {
+        fputs("error: macOS Camera permission denied. Enable Camera access for your terminal app in System Settings -> Privacy & Security -> Camera\n", stderr)
+        exit(3)
+    }
+} else if authStatus == .denied || authStatus == .restricted {
+    fputs("error: macOS Camera permission denied. Enable Camera access for your terminal app in System Settings -> Privacy & Security -> Camera\n", stderr)
+    exit(3)
+}
+
 guard let device = AVCaptureDevice(uniqueID: uniqueID) else {
     fputs("error: AVCaptureDevice not found for uniqueID=\(uniqueID)\n", stderr)
     exit(1)
@@ -78,6 +98,13 @@ final class FrameDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
 let session = AVCaptureSession()
 session.beginConfiguration()
+if targetW <= 640 && targetH <= 480 && session.canSetSessionPreset(.vga640x480) {
+    session.sessionPreset = .vga640x480
+} else if targetW <= 1280 && targetH <= 720 && session.canSetSessionPreset(.hd1280x720) {
+    session.sessionPreset = .hd1280x720
+} else if targetW <= 1920 && targetH <= 1080 && session.canSetSessionPreset(.hd1920x1080) {
+    session.sessionPreset = .hd1920x1080
+}
 
 do {
     let input = try AVCaptureDeviceInput(device: device)

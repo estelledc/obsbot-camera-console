@@ -860,9 +860,16 @@ function updateCameraCardUI(cam) {
     card.querySelector("[data-role='hudPtz']").textContent = `PAN ${ptz.pan_deg}° | TILT ${ptz.tilt_deg}° | Z${ptz.zoom}`;
   }
   const st = cam.stream;
-  card.querySelector("[data-role='hudFps']").textContent = st.running
-    ? `${st.resolution} · ${st.fps_actual}fps`
-    : (st.restarting ? "重连中..." : "未开流");
+  const hudFps = card.querySelector("[data-role='hudFps']");
+  if (st.running && st.fps_actual > 0) {
+    hudFps.textContent = `${st.resolution} · ${st.fps_actual}fps`;
+  } else if (st.last_error && st.last_error.toLowerCase().includes("permission denied")) {
+    hudFps.textContent = "缺少相机权限（请在系统设置→隐私→相机授权终端）";
+  } else if (st.restarting || (st.running && st.frame_seq === 0)) {
+    hudFps.textContent = "重连中...";
+  } else {
+    hudFps.textContent = "未开流";
+  }
 
   const selQ = card.querySelector("[data-role='selQuality']");
   if (document.activeElement !== selQ) selQ.value = cam.slot.quality;
@@ -910,8 +917,9 @@ function updateCameraCardUI(cam) {
   const pillLbl = document.querySelector(`[data-pill-label="${cam.id}"]`);
   if (pillLbl) pillLbl.textContent = cam.label;
 
-  // Auto-reconnect browser MJPEG only if backend is not already restarting
-  if (streamEnabled[cam.id] && !st.restarting && ((st.frame_age_sec !== null && st.frame_age_sec > 12) || !st.running)) {
+  // Auto-reconnect browser MJPEG only if backend is not already restarting or blocked by permission
+  const permDenied = Boolean(st.last_error && st.last_error.toLowerCase().includes("permission denied"));
+  if (streamEnabled[cam.id] && !st.restarting && !permDenied && ((st.frame_age_sec !== null && st.frame_age_sec > 12) || !st.running)) {
     const now = Date.now();
     if (now - (lastStallReload[cam.id] || 0) > 12000) {
       lastStallReload[cam.id] = now;

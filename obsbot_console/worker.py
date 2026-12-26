@@ -68,6 +68,8 @@ class StreamMjpegWorker:
         self._restarting = False
         self._backoff_sec = 0.8
         self._video_idx: int | None = None
+        self._force_ffmpeg_fallback = False
+        self._force_device_rescan = False
 
     @property
     def camera_id(self) -> str:
@@ -217,7 +219,7 @@ class StreamMjpegWorker:
         be = backend or detect_capture_backend()
         # On macOS, prefer native AVCaptureDevice(uniqueID:) helper so identical-name cameras
         # never collide due to ffmpeg avfoundation's unstable index ordering / atoi("0x...") == 0 bug.
-        if be == "avfoundation" and video_dev.get("unique_id"):
+        if be == "avfoundation" and video_dev.get("unique_id") and not self._force_ffmpeg_fallback:
             helper = ensure_macos_capture_helper()
             if helper:
                 jq = max(0.45, min(0.95, 1.0 - self._mjpeg_quality() * 0.04))
@@ -252,8 +254,11 @@ class StreamMjpegWorker:
     def _run_loop(self, gen: int) -> None:
         ffmpeg_bin = self.cfg.resolved_ffmpeg()
         local_proc: subprocess.Popen[bytes] | None = None
+        got_any_frame = False
+        used_native_helper = False
         try:
-            devs = list_capture_devices(ffmpeg_bin)
+            devs = list_capture_devices(ffmpeg_bin, force=self._force_device_rescan)
+            self._force_device_rescan = False
             with self._lock:
                 if self._stop_event.is_set() or gen != self._gen:
                     return
@@ -275,6 +280,7 @@ class StreamMjpegWorker:
                 self._video_idx = vdev["index"]
 
             cmd = self._build_cmd(vdev, backend=backend)
+            used_native_helper = "_macos_capture" in str(cmd[0])
             local_proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -346,8 +352,14 @@ class StreamMjpegWorker:
                 if not chunk:
                     if not self._stop_event.is_set():
                         err = " | ".join(stderr_tail[-3:])
+                        rc = local_proc.poll()
+                        if not err and not got_any_frame:
+                            err = "No video frames received (check macOS Camera permission or camera connection)"
                         with self._lock:
-                            self._last_error = err or f"ffmpeg exited with code {local_proc.poll()}"
+                            self._last_error = err or f"capture exited with code {rc}"
+                        if used_native_helper and not got_any_frame and "permission denied" not in err.lower():
+                            self._force_ffmpeg_fallback = True
+                        self._force_device_rescan = True
                     break
                 buf.extend(chunk)
                 while True:
@@ -363,6 +375,7 @@ class StreamMjpegWorker:
                         break
                     frame = bytes(buf[s : e + 2])
                     del buf[: e + 2]
+                    got_any_frame = True
                     now = time.time()
                     win_frames += 1
                     dt = now - win_start
@@ -372,6 +385,7 @@ class StreamMjpegWorker:
                         self._frame = frame
                         self._frame_seq += 1
                         self._frame_ts = now
+                        self._last_error = None
                         self._backoff_sec = 0.8
                         if dt >= 1.0:
                             self._fps_est = win_frames / dt

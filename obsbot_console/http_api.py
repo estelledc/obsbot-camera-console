@@ -10,6 +10,7 @@ from logging.handlers import RotatingFileHandler
 import mimetypes
 import os
 import re
+import select
 import signal
 import socket
 import sys
@@ -545,7 +546,24 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     break
                 remaining -= len(chunk)
 
+    def _client_disconnected(self) -> bool:
+        try:
+            r, _, _ = select.select([self.connection], [], [], 0)
+            if r:
+                data = self.connection.recv(1, socket.MSG_PEEK)
+                if not data:
+                    return True
+        except OSError:
+            return True
+        return False
+
     def _serve_mjpeg(self, cam: CameraUnit) -> None:
+        # Auto-wake camera if it entered hardware sleep so preview/reconnect immediately gets frames
+        try:
+            if cam.xu.is_sleeping():
+                cam.xu.ensure_awake()
+        except Exception:
+            pass
         cam.worker.subscribe()
         try:
             self.send_response(HTTPStatus.OK)
@@ -554,15 +572,21 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self.send_header("Pragma", "no-cache")
             self.end_headers()
             seq = 0
+            idle_timeouts = 0
             while not self.st.shutting_down:
-                next_seq, frame = cam.worker.wait_next_frame(seq, timeout=5.0)
-                if self.st.shutting_down:
+                next_seq, frame = cam.worker.wait_next_frame(seq, timeout=3.0)
+                if self.st.shutting_down or self._client_disconnected():
                     break
                 if not frame or next_seq <= seq:
+                    idle_timeouts += 1
                     st = cam.worker.status()
                     if not st["running"] and not st.get("restarting"):
                         break
+                    # Close stalled stream cleanly after ~15s without frames so zombie subscribers never pile up
+                    if idle_timeouts >= 5:
+                        break
                     continue
+                idle_timeouts = 0
                 seq = next_seq
                 header = (
                     b"--frame\r\n"
@@ -572,7 +596,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 try:
                     self.wfile.write(header + frame + b"\r\n")
                     self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, OSError):
                     break
         finally:
             cam.worker.unsubscribe()
