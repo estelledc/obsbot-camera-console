@@ -445,6 +445,8 @@ let lastStallReload = {};
 let allPresets = {};
 let vendorCache = {};
 let initialStreamsStarted = false;
+let lastBootId = null;
+let serverOffline = false;
 
 const $ = (id) => document.getElementById(id);
 const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -861,10 +863,18 @@ function updateCameraCardUI(cam) {
   }
   const st = cam.stream;
   const hudFps = card.querySelector("[data-role='hudFps']");
+  const ph = card.querySelector("[data-role='ph']");
+  const img = card.querySelector("[data-role='img']");
+  const permDenied = Boolean(st.last_error && st.last_error.toLowerCase().includes("permission denied"));
   if (st.running && st.fps_actual > 0) {
     hudFps.textContent = `${st.resolution} · ${st.fps_actual}fps`;
-  } else if (st.last_error && st.last_error.toLowerCase().includes("permission denied")) {
-    hudFps.textContent = "缺少相机权限（请在系统设置→隐私→相机授权终端）";
+  } else if (permDenied) {
+    hudFps.textContent = "缺少相机权限";
+    if (ph) {
+      ph.innerHTML = `<b>缺少 macOS 相机权限</b><br><br>请打开「系统设置 → 隐私与安全性 → 相机」<br>勾选启动服务的终端应用后重启服务`;
+      ph.style.display = "block";
+    }
+    if (img) img.style.display = "none";
   } else if (st.restarting || (st.running && st.frame_seq === 0)) {
     hudFps.textContent = "重连中...";
   } else {
@@ -917,11 +927,11 @@ function updateCameraCardUI(cam) {
   const pillLbl = document.querySelector(`[data-pill-label="${cam.id}"]`);
   if (pillLbl) pillLbl.textContent = cam.label;
 
-  // Auto-reconnect browser MJPEG only if backend is not already restarting or blocked by permission
-  const permDenied = Boolean(st.last_error && st.last_error.toLowerCase().includes("permission denied"));
-  if (streamEnabled[cam.id] && !st.restarting && !permDenied && ((st.frame_age_sec !== null && st.frame_age_sec > 12) || !st.running)) {
+  // Auto-reconnect browser MJPEG if stalled, stopped, or broken <img> (naturalWidth === 0 while backend has frames)
+  const imgBroken = Boolean(img && img.style.display === "block" && img.complete && img.naturalWidth === 0 && st.running && st.frame_seq > 0);
+  if (streamEnabled[cam.id] && !st.restarting && !permDenied && (imgBroken || (st.frame_age_sec !== null && st.frame_age_sec > 10) || !st.running)) {
     const now = Date.now();
-    if (now - (lastStallReload[cam.id] || 0) > 12000) {
+    if (now - (lastStallReload[cam.id] || 0) > 6000) {
       lastStallReload[cam.id] = now;
       setCamStreamUI(cam.id, true, true);
     }
@@ -1480,6 +1490,10 @@ async function pollStatus() {
   polling = true;
   try {
     const d = await api("/api/status");
+    const serverRestarted = Boolean(lastBootId && d.boot_id && d.boot_id !== lastBootId);
+    const recoveredFromOffline = serverOffline;
+    lastBootId = d.boot_id || lastBootId;
+    serverOffline = false;
     const prevConnected = Object.fromEntries(cameras.map(c => [c.id, Boolean(c.device && c.device.connected)]));
     cameras = d.cameras || [];
     cameraMap = {};
@@ -1493,10 +1507,15 @@ async function pollStatus() {
     buildCameraCards();
     for (const c of cameras) {
       updateCameraCardUI(c);
-      // Auto-start stream when a camera hot-plugs from disconnected -> connected
-      if (initialStreamsStarted && !prevConnected[c.id] && c.device && c.device.connected && streamEnabled[c.id] !== false) {
+      // Auto-reconnect stream on server restart, network recovery, or camera hot-plug
+      const hotPlugged = !prevConnected[c.id] && c.device && c.device.connected;
+      if (initialStreamsStarted && (serverRestarted || recoveredFromOffline || hotPlugged) && c.device && c.device.connected && streamEnabled[c.id] !== false) {
         setCamStreamUI(c.id, true, true);
       }
+    }
+    if (serverRestarted || recoveredFromOffline) {
+      toast("服务已重新连接，正在恢复视频流...");
+      loadVendor();
     }
 
     const anyRec = cameras.some(c => c.recording && c.recording.recording);
@@ -1521,6 +1540,7 @@ async function pollStatus() {
       loadVendor();
     }
   } catch (_) {
+    serverOffline = true;
   } finally {
     polling = false;
   }
@@ -1559,7 +1579,19 @@ window.addEventListener("keydown", (e) => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) pollStatus();
+  if (!document.hidden) {
+    pollStatus();
+    // Re-attach streams if browser suspended MJPEG connections while tab was hidden or Mac slept
+    for (const c of cameras) {
+      if (streamEnabled[c.id]) {
+        const card = document.querySelector(`.cam-card[data-cam-id="${c.id}"]`);
+        const img = card && card.querySelector("[data-role='img']");
+        if (img && img.complete && img.naturalWidth === 0) {
+          setCamStreamUI(c.id, true, true);
+        }
+      }
+    }
+  }
 });
 loadPresets();
 pollStatus();

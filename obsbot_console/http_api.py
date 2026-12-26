@@ -270,6 +270,7 @@ class CameraUnit:
 class ConsoleState:
     def __init__(self, cfg: ConsoleConfig):
         self.cfg = cfg
+        self.boot_id = f"{os.getpid()}-{int(time.time() * 1000)}"
         self.camera_order: list[str] = []
         self.cameras: dict[str, CameraUnit] = {}
         self.shutting_down = False
@@ -339,9 +340,14 @@ class ConsoleState:
                         existing.slot.usb_serial = ""
                         existing.uvc.rebind_usb(slot.usb_bus, slot.usb_address)
                         existing.xu.invalidate_cache()
-                    if vid_changed and existing.worker.status()["subscribers"] > 0:
+                    st_w = existing.worker.status()
+                    if (vid_changed or usb_changed) and st_w["subscribers"] > 0:
+                        existing.worker._force_ffmpeg_fallback = False
+                        existing.worker._force_device_rescan = True
                         existing.worker.restart()
-                    elif not existing.worker.status()["running"] and existing.worker.status()["subscribers"] > 0 and slot.video_index is not None:
+                    elif not st_w["running"] and st_w["subscribers"] > 0 and slot.video_index is not None:
+                        existing.worker._force_ffmpeg_fallback = False
+                        existing.worker._force_device_rescan = True
                         existing.worker.start()
             self.cfg.cameras = [self.cameras[cid].slot for cid in self.camera_order if cid in self.cameras]
             if changed_any and DEFAULT_CONFIG_PATH.exists():
@@ -580,6 +586,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 if not frame or next_seq <= seq:
                     idle_timeouts += 1
                     st = cam.worker.status()
+                    # If hardware auto-slept mid-stream, wake it automatically on first timeout
+                    if idle_timeouts == 2:
+                        try:
+                            if cam.xu.is_sleeping():
+                                LOGGER.info("Camera %s auto-slept during stream; waking up...", cam.slot.id)
+                                cam.xu.ensure_awake()
+                        except Exception:
+                            pass
                     if not st["running"] and not st.get("restarting"):
                         break
                     # Close stalled stream cleanly after ~15s without frames so zombie subscribers never pile up
@@ -637,6 +651,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 primary = cams_status[0]
                 self._send_json({
                     "ok": True,
+                    "boot_id": self.st.boot_id,
                     "cameras": cams_status,
                     "view_mode": self.st.cfg.view_mode,
                     "device": primary["device"],

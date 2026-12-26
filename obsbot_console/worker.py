@@ -271,6 +271,7 @@ class StreamMjpegWorker:
                 preferred_device_id=self._preferred_video_device_id(),
             )
             if vdev is None:
+                self._force_device_rescan = True
                 with self._lock:
                     self._last_error = f"Video device '{self._video_device_name()}' not found via {ffmpeg_bin} ({backend})"
                     self._running = False
@@ -387,6 +388,8 @@ class StreamMjpegWorker:
                         self._frame_ts = now
                         self._last_error = None
                         self._backoff_sec = 0.8
+                        if used_native_helper:
+                            self._force_ffmpeg_fallback = False
                         if dt >= 1.0:
                             self._fps_est = win_frames / dt
                             win_start = now
@@ -416,7 +419,10 @@ class StreamMjpegWorker:
                     self._backoff_sec = min(5.0, self._backoff_sec * 1.6)
                 self._cond.notify_all()
             if should_restart:
-                time.sleep(delay)
+                # Slow down retry loop when blocked by macOS Camera TCC permission denial
+                with self._lock:
+                    perm_err = bool(self._last_error and "permission denied" in self._last_error.lower())
+                time.sleep(6.0 if perm_err else delay)
                 with self._lock:
                     if gen != self._gen:
                         return
