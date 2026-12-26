@@ -96,7 +96,7 @@ cd obsbot-camera-console
 ./obsbotctl.py --pretty rec --all --duration 5 --label sync
 ```
 
-更多硬件寄存器与实测性能详见 [CAPABILITIES.md](CAPABILITIES.md)、[docs/TEST_PLAN.md](docs/TEST_PLAN.md) 与 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)。
+更多部署细节（macOS / Linux / Windows、udev 权限、后台自启、SSH 远程访问、跨机迁移与排查）详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)；硬件寄存器与实测性能详见 [CAPABILITIES.md](CAPABILITIES.md)、[docs/TEST_PLAN.md](docs/TEST_PLAN.md) 与 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)。
 
 ## 开源协议
 

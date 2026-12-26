@@ -121,6 +121,7 @@ cd obsbot-camera-console
 
 ## Hardware Capabilities, Benchmarks & Protocol
 
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): Cross-platform deployment guide (macOS / Linux / Windows, udev rules, launchd / systemd services, SSH remote access, and troubleshooting).
 - [CAPABILITIES.md](CAPABILITIES.md): Verified UVC + Extension Unit 2 register map on **OBSBOT Tiny SE** (`3564:feff`).
 - [docs/TEST_PLAN.md](docs/TEST_PLAN.md) & [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md): Dual-camera T1–T5 performance, latency, concurrency, and visual QA benchmark results.
 
@@ -130,8 +131,8 @@ cd obsbot-camera-console
 | --- | --- | --- |
 | `OBSBOT_LISTEN_HOST` | `127.0.0.1` | Local HTTP bind address (keep loopback for safety) |
 | `OBSBOT_PORT` | `8766` | Local HTTP listen port |
-| `OBSBOT_QUALITY` | `1080p30` | Default preview quality (`1080p100`, `1080p60`, `1080p30`, `720p120`, `720p60`, `720p30`, `480p30`) |
-| `OBSBOT_MJPEG_QUALITY` | `3` | `ffmpeg -q:v` JPEG quality (`1` best – `15` smallest) |
+| `OBSBOT_QUALITY` | `720p30` | Default preview quality (`1080p100`, `1080p60`, `1080p30`, `720p120`, `720p60`, `720p30`, `480p30`) |
+| `OBSBOT_MJPEG_QUALITY` | `4` | `ffmpeg -q:v` JPEG quality (`1` best – `15` smallest) |
 | `OBSBOT_FFMPEG` | auto-detect | Explicit path to `ffmpeg` binary |
 | `OBSBOT_LIBUSB` | auto-detect | Explicit path to `libusb-1.0` shared library |
 
