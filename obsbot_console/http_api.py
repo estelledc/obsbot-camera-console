@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -40,8 +41,31 @@ from .worker import StreamMjpegWorker
 from .xu import OBSBOTVendorController
 
 
-def discover_camera_slots(cfg: ConsoleConfig, force: bool = False) -> list[CameraSlotConfig]:
-    """Merge saved camera slots with live capture and USB devices (shared by HTTP API and CLI)."""
+def _probe_usb_serial(cfg: ConsoleConfig, ud: dict[str, Any]) -> str:
+    """Best-effort read of an OBSBOT camera's hardware serial number over XU2."""
+    uvc = OBSBOTUVCController(
+        vid=int(ud.get("vid", cfg.vid)),
+        pid=int(ud.get("pid", cfg.pid)),
+        libusb_path=cfg.resolved_libusb(),
+        usb_bus=int(ud["usb_bus"]),
+        usb_address=int(ud["usb_address"]),
+        strict_usb_binding=True,
+    )
+    try:
+        xu = OBSBOTVendorController(uvc)
+        return str(xu.get_system_info().get("serial") or "").strip()
+    except Exception:
+        return ""
+    finally:
+        uvc.close()
+
+
+def discover_camera_slots(
+    cfg: ConsoleConfig,
+    force: bool = False,
+    known_serials: dict[tuple[int, int], str] | None = None,
+) -> list[CameraSlotConfig]:
+    """Merge saved camera slots with live capture and USB devices (pure: never mutates cfg.cameras in place)."""
     try:
         cap_devs = list_capture_devices(cfg.resolved_ffmpeg(), force=force)
     except Exception:
@@ -68,10 +92,11 @@ def discover_camera_slots(cfg: ConsoleConfig, force: bool = False) -> list[Camer
     used_vidx: set[int] = set()
     used_aidx: set[int] = set()
 
-    slots: list[CameraSlotConfig] = []
+    # Always clone existing slots so callers (e.g. reconcile_cameras) can accurately diff old vs new state
+    raw_slots: list[CameraSlotConfig] = []
     for i in range(count):
         if i < len(cfg.cameras):
-            slot = cfg.cameras[i]
+            slot = copy.deepcopy(cfg.cameras[i])
             if not slot.id:
                 slot.id = f"cam{i + 1}"
             if not slot.label:
@@ -87,35 +112,127 @@ def discover_camera_slots(cfg: ConsoleConfig, force: bool = False) -> list[Camer
                 quality="720p30",
                 mjpeg_quality=4,
             )
+        raw_slots.append(slot)
 
-        # Prefer stable hardware device_id (macOS uniqueID / Linux /dev/videoN) over shifting index
-        cur_vdev = None
-        if slot.video_device_id and slot.video_device_id in valid_video_by_id:
-            cand_vdev = valid_video_by_id[slot.video_device_id]
-            if cand_vdev["index"] not in used_vidx:
-                cur_vdev = cand_vdev
-                slot.video_index = cand_vdev["index"]
-        if cur_vdev is None and slot.video_index is not None:
-            cur_vdev = valid_video_by_idx.get(slot.video_index)
-        cur_vname = cur_vdev["name"] if cur_vdev else ""
-        stale_non_obsbot = ("obsbot" not in cur_vname.lower()) and any(
-            vd["index"] not in used_vidx for vd in obsbot_videos
-        )
-        if slot.video_index not in valid_video_indices or slot.video_index in used_vidx or stale_non_obsbot:
-            slot.video_index = None
-            slot.video_device_id = ""
+    # Pass 1: Hardware serial identity pinning (survives USB port swaps & hot-plug without swapping cam1/cam2)
+    saved_serials = {s.usb_serial for s in raw_slots if s.usb_serial}
+    usb_by_serial: dict[str, dict[str, Any]] = {}
+    if saved_serials and usb_devs:
+        cached_map = dict(known_serials or {})
+        for s in raw_slots:
+            if s.usb_serial and s.usb_bus is not None and s.usb_address is not None:
+                cached_map.setdefault((s.usb_bus, s.usb_address), s.usb_serial)
+        for ud in usb_devs:
+            pair = (ud["usb_bus"], ud["usb_address"])
+            sn = "" if force else cached_map.get(pair, "")
+            if not sn:
+                sn = _probe_usb_serial(cfg, ud)
+            if sn:
+                usb_by_serial[sn] = ud
+    all_serials_probed = bool(saved_serials) and (len(usb_by_serial) == len(usb_devs))
+
+    pinned_slots: set[int] = set()
+    if usb_by_serial or (all_serials_probed and len(usb_devs) == 0):
+        for idx, slot in enumerate(raw_slots):
+            if not slot.usb_serial:
+                continue
+            ud = usb_by_serial.get(slot.usb_serial)
+            if ud is not None:
+                pair = (ud["usb_bus"], ud["usb_address"])
+                if pair not in used_usb:
+                    slot.usb_bus = ud["usb_bus"]
+                    slot.usb_address = ud["usb_address"]
+                    slot.pid = ud["pid"]
+                    used_usb.add(pair)
+                    pinned_slots.add(idx)
+                    # Bind the video device on this exact USB bus (prefer existing device_id if still on same bus)
+                    matched_vdev = None
+                    if slot.video_device_id and slot.video_device_id in valid_video_by_id:
+                        cand = valid_video_by_id[slot.video_device_id]
+                        if cand["index"] not in used_vidx and cand.get("usb_bus") == slot.usb_bus:
+                            matched_vdev = cand
+                    if matched_vdev is None:
+                        for vd in obsbot_videos:
+                            if vd["index"] not in used_vidx and vd.get("usb_bus") == slot.usb_bus:
+                                matched_vdev = vd
+                                break
+                    if matched_vdev is not None:
+                        slot.video_index = matched_vdev["index"]
+                        slot.video_device_name = matched_vdev["name"]
+                        slot.video_device_id = str(matched_vdev.get("device_id") or "")
+                        used_vidx.add(matched_vdev["index"])
+                    else:
+                        slot.video_index = None
+                        slot.video_device_id = ""
+            elif all_serials_probed:
+                # This camera's serial is definitely absent from all live USB devices -> mark unplugged cleanly
+                slot.usb_bus = None
+                slot.usb_address = None
+                slot.video_index = None
+                slot.video_device_id = ""
+                pinned_slots.add(idx)
+
+    slots: list[CameraSlotConfig] = []
+    for i, slot in enumerate(raw_slots):
+        if i not in pinned_slots:
+            # Prefer stable hardware device_id (macOS uniqueID / Linux /dev/videoN) over shifting index
             cur_vdev = None
-            for vd in obsbot_videos:
-                if vd["index"] not in used_vidx:
-                    slot.video_index = vd["index"]
-                    slot.video_device_name = vd["name"]
-                    slot.video_device_id = str(vd.get("device_id") or "")
-                    cur_vdev = vd
-                    break
-        elif cur_vdev is not None:
-            slot.video_device_id = str(cur_vdev.get("device_id") or "")
-        if slot.video_index is not None:
-            used_vidx.add(slot.video_index)
+            if slot.video_device_id and slot.video_device_id in valid_video_by_id:
+                cand_vdev = valid_video_by_id[slot.video_device_id]
+                if cand_vdev["index"] not in used_vidx:
+                    cur_vdev = cand_vdev
+                    slot.video_index = cand_vdev["index"]
+            if cur_vdev is None and slot.video_index is not None:
+                cur_vdev = valid_video_by_idx.get(slot.video_index)
+            cur_vname = cur_vdev["name"] if cur_vdev else ""
+            stale_non_obsbot = ("obsbot" not in cur_vname.lower()) and any(
+                vd["index"] not in used_vidx for vd in obsbot_videos
+            )
+            if slot.video_index not in valid_video_indices or slot.video_index in used_vidx or stale_non_obsbot:
+                slot.video_index = None
+                slot.video_device_id = ""
+                cur_vdev = None
+                for vd in obsbot_videos:
+                    if vd["index"] not in used_vidx:
+                        slot.video_index = vd["index"]
+                        slot.video_device_name = vd["name"]
+                        slot.video_device_id = str(vd.get("device_id") or "")
+                        cur_vdev = vd
+                        break
+            elif cur_vdev is not None:
+                slot.video_device_id = str(cur_vdev.get("device_id") or "")
+            if slot.video_index is not None:
+                used_vidx.add(slot.video_index)
+
+            # Prefer hardware-verified USB bus from the matched video device (supports multiple cameras on same hub/bus)
+            hw_bus = cur_vdev.get("usb_bus") if cur_vdev else None
+            if hw_bus is not None and hw_bus in usb_by_bus:
+                for ud in usb_by_bus[hw_bus]:
+                    cand = (ud["usb_bus"], ud["usb_address"])
+                    if cand not in used_usb:
+                        slot.usb_bus = ud["usb_bus"]
+                        slot.usb_address = ud["usb_address"]
+                        slot.pid = ud["pid"]
+                        break
+
+            pair = (slot.usb_bus, slot.usb_address)
+            if (
+                slot.usb_bus is None
+                or slot.usb_address is None
+                or pair not in valid_usb_pairs
+                or pair in used_usb
+            ):
+                slot.usb_bus = None
+                slot.usb_address = None
+                for ud in usb_devs:
+                    cand = (ud["usb_bus"], ud["usb_address"])
+                    if cand not in used_usb:
+                        slot.usb_bus = ud["usb_bus"]
+                        slot.usb_address = ud["usb_address"]
+                        slot.pid = ud["pid"]
+                        break
+            if slot.usb_bus is not None and slot.usb_address is not None:
+                used_usb.add((slot.usb_bus, slot.usb_address))
 
         # Always auto-select an OBSBOT microphone (never leave muted/-1 or stuck on iPhone/non-OBSBOT mic)
         cur_adev = valid_audio_by_idx.get(slot.audio_index) if slot.audio_index is not None else None
@@ -145,36 +262,6 @@ def discover_camera_slots(cfg: ConsoleConfig, force: bool = False) -> list[Camer
                 slot.audio_device_name = first_a["name"]
         if slot.audio_index is not None and slot.audio_index >= 0:
             used_aidx.add(slot.audio_index)
-
-        # Prefer hardware-verified USB bus from the matched video device (supports multiple cameras on same hub/bus)
-        hw_bus = cur_vdev.get("usb_bus") if cur_vdev else None
-        if hw_bus is not None and hw_bus in usb_by_bus:
-            for ud in usb_by_bus[hw_bus]:
-                cand = (ud["usb_bus"], ud["usb_address"])
-                if cand not in used_usb:
-                    slot.usb_bus = ud["usb_bus"]
-                    slot.usb_address = ud["usb_address"]
-                    slot.pid = ud["pid"]
-                    break
-
-        pair = (slot.usb_bus, slot.usb_address)
-        if (
-            slot.usb_bus is None
-            or slot.usb_address is None
-            or pair not in valid_usb_pairs
-            or pair in used_usb
-        ):
-            slot.usb_bus = None
-            slot.usb_address = None
-            for ud in usb_devs:
-                cand = (ud["usb_bus"], ud["usb_address"])
-                if cand not in used_usb:
-                    slot.usb_bus = ud["usb_bus"]
-                    slot.usb_address = ud["usb_address"]
-                    slot.pid = ud["pid"]
-                    break
-        if slot.usb_bus is not None and slot.usb_address is not None:
-            used_usb.add((slot.usb_bus, slot.usb_address))
 
         slots.append(slot)
     return slots
@@ -214,6 +301,7 @@ class CameraUnit:
             libusb_path=cfg.resolved_libusb(),
             usb_bus=slot.usb_bus,
             usb_address=slot.usb_address,
+            strict_usb_binding=True,
         )
         self.xu = OBSBOTVendorController(self.uvc)
         self.worker = StreamMjpegWorker(cfg, slot=slot, occurrence=occurrence)
@@ -288,31 +376,63 @@ class ConsoleState:
         except Exception:
             return ()
 
+    def _has_pending_video_bind(self) -> bool:
+        with self._state_lock:
+            for cam in self.cameras.values():
+                s = cam.slot
+                if s.usb_bus is not None and s.usb_bus != -1 and s.video_index is None:
+                    return True
+        return False
+
     def _start_hotplug_monitor(self) -> None:
         self._last_usb_sig = self._usb_signature()
 
         def _monitor() -> None:
+            pending_video_retries = 0
             while not self.shutting_down:
-                time.sleep(2.5)
+                time.sleep(1.0)
                 if self.shutting_down:
                     break
                 sig = self._usb_signature()
                 if sig != self._last_usb_sig:
                     LOGGER.info("USB hot-plug change detected: %s -> %s", self._last_usb_sig, sig)
                     self._last_usb_sig = sig
-                    # Give OS (macOS CoreMediaIO / Linux udev) a moment to finish video device registration
+                    # Give OS (macOS CoreMediaIO / Linux udev) a moment to register the video device
                     time.sleep(1.0)
                     if not self.shutting_down:
                         try:
                             self.reconcile_cameras()
                         except Exception as exc:
                             LOGGER.warning("Hot-plug reconcile failed: %s", exc)
+                        pending_video_retries = 4 if self._has_pending_video_bind() else 0
+                elif pending_video_retries > 0:
+                    # Retry while macOS CoreMediaIO finishes registering UVC video stream after USB attach
+                    pending_video_retries -= 1
+                    try:
+                        self.reconcile_cameras()
+                    except Exception as exc:
+                        LOGGER.warning("Delayed hot-plug video reconcile failed: %s", exc)
+                    if not self._has_pending_video_bind():
+                        pending_video_retries = 0
 
         threading.Thread(target=_monitor, name="obsbot-hotplug-monitor", daemon=True).start()
 
     def reconcile_cameras(self) -> list[dict[str, Any]]:
         """Re-scan capture & USB devices and hot-bind newly plugged or moved cameras without restart."""
         with self._state_lock:
+            # Snapshot current bindings BEFORE discovery so we can accurately detect changes
+            prev_snap: dict[str, tuple[Any, ...]] = {
+                cid: (
+                    c.slot.usb_bus,
+                    c.slot.usb_address,
+                    c.slot.video_index,
+                    c.slot.video_device_id,
+                    c.slot.audio_index,
+                    c.uvc.usb_bus,
+                    c.uvc.usb_address,
+                )
+                for cid, c in self.cameras.items()
+            }
             new_slots = discover_camera_slots(self.cfg, force=True)
             self._last_usb_sig = self._usb_signature()
             changed_any = False
@@ -328,20 +448,38 @@ class ConsoleState:
                         slot.id, slot.video_index, slot.video_device_id, slot.usb_bus, slot.usb_address,
                     )
                 else:
-                    old = existing.slot
-                    usb_changed = (old.usb_bus != slot.usb_bus or old.usb_address != slot.usb_address)
-                    vid_changed = (old.video_index != slot.video_index or old.video_device_id != slot.video_device_id)
-                    if usb_changed or vid_changed or old.audio_index != slot.audio_index:
+                    old_bus, old_addr, old_vidx, old_vid, old_aidx, uvc_bus, uvc_addr = prev_snap[slot.id]
+                    usb_changed = (
+                        old_bus != slot.usb_bus
+                        or old_addr != slot.usb_address
+                        or uvc_bus != slot.usb_bus
+                        or uvc_addr != slot.usb_address
+                    )
+                    vid_changed = (old_vidx != slot.video_index or old_vid != slot.video_device_id)
+                    if usb_changed or vid_changed or old_aidx != slot.audio_index:
                         changed_any = True
+                        LOGGER.info(
+                            "Hot-reconciled camera %s: usb %s:%s -> %s:%s, video %s(%s) -> %s(%s)",
+                            slot.id, old_bus, old_addr, slot.usb_bus, slot.usb_address,
+                            old_vidx, old_vid, slot.video_index, slot.video_device_id,
+                        )
                     existing.slot = slot
                     existing.worker.slot = slot
                     existing.media.slot = slot
                     if usb_changed:
-                        existing.slot.usb_serial = ""
+                        # Preserve saved usb_serial so unplug/replug remembers camera identity
                         existing.uvc.rebind_usb(slot.usb_bus, slot.usb_address)
                         existing.xu.invalidate_cache()
+                        if slot.usb_bus is None and existing.media.recording_status().get("recording"):
+                            try:
+                                existing.media.stop_recording()
+                            except Exception:
+                                pass
                     st_w = existing.worker.status()
-                    if (vid_changed or usb_changed) and st_w["subscribers"] > 0:
+                    if slot.video_index is None and not slot.video_device_id:
+                        if st_w["running"]:
+                            existing.worker.stop()
+                    elif (vid_changed or usb_changed) and st_w["subscribers"] > 0:
                         existing.worker._force_ffmpeg_fallback = False
                         existing.worker._force_device_rescan = True
                         existing.worker.restart()

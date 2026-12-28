@@ -1497,6 +1497,7 @@ async function pollStatus() {
     lastBootId = d.boot_id || lastBootId;
     serverOffline = false;
     const prevConnected = Object.fromEntries(cameras.map(c => [c.id, Boolean(c.device && c.device.connected)]));
+    const prevVideoKey = Object.fromEntries(cameras.map(c => [c.id, (c.slot && (c.slot.video_device_id || (c.slot.video_index != null ? String(c.slot.video_index) : ""))) || ""]));
     cameras = d.cameras || [];
     cameraMap = {};
     for (const c of cameras) cameraMap[c.id] = c;
@@ -1507,13 +1508,21 @@ async function pollStatus() {
       viewMode = d.view_mode;
     }
     buildCameraCards();
+    let anyHotPlugged = false;
     for (const c of cameras) {
       updateCameraCardUI(c);
-      // Auto-reconnect stream on server restart, network recovery, or camera hot-plug
+      // Auto-reconnect stream on server restart, network recovery, USB hot-plug, or delayed OS video registration
+      const curVideoKey = (c.slot && (c.slot.video_device_id || (c.slot.video_index != null ? String(c.slot.video_index) : ""))) || "";
       const hotPlugged = !prevConnected[c.id] && c.device && c.device.connected;
-      if (initialStreamsStarted && (serverRestarted || recoveredFromOffline || hotPlugged) && c.device && c.device.connected && streamEnabled[c.id] !== false) {
+      const videoBecameReady = Boolean(curVideoKey) && curVideoKey !== prevVideoKey[c.id];
+      if (hotPlugged) anyHotPlugged = true;
+      if (initialStreamsStarted && (serverRestarted || recoveredFromOffline || hotPlugged || videoBecameReady) && c.device && c.device.connected && curVideoKey && streamEnabled[c.id] !== false) {
         setCamStreamUI(c.id, true, true);
       }
+    }
+    if (anyHotPlugged && initialStreamsStarted) {
+      toast("检测到相机热插拔，已自动恢复连接");
+      loadVendor();
     }
     if (serverRestarted || recoveredFromOffline) {
       toast("服务已重新连接，正在恢复视频流...");

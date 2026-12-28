@@ -263,12 +263,22 @@ class StreamMjpegWorker:
                 if self._stop_event.is_set() or gen != self._gen:
                     return
             backend = devs.get("backend") or detect_capture_backend()
+            pref_vidx = self._preferred_video_index()
+            pref_vid = self._preferred_video_device_id()
+            if self.slot is not None and pref_vidx is None and not pref_vid:
+                self._force_device_rescan = True
+                with self._lock:
+                    self._last_error = f"Camera '{self.camera_id}' is disconnected (waiting for USB hot-plug)"
+                    self._running = False
+                    self._cond.notify_all()
+                return
             vdev = resolve_device(
                 devs["video"],
                 self._video_device_name(),
-                preferred_index=self._preferred_video_index(),
+                preferred_index=pref_vidx,
                 occurrence=self._occurrence,
-                preferred_device_id=self._preferred_video_device_id(),
+                preferred_device_id=pref_vid,
+                strict_device_id=bool(self.slot is not None and pref_vid),
             )
             if vdev is None:
                 self._force_device_rescan = True
@@ -358,7 +368,12 @@ class StreamMjpegWorker:
                             err = "No video frames received (check macOS Camera permission or camera connection)"
                         with self._lock:
                             self._last_error = err or f"capture exited with code {rc}"
-                        if used_native_helper and not got_any_frame and "permission denied" not in err.lower():
+                        if (
+                            used_native_helper
+                            and not got_any_frame
+                            and "permission denied" not in err.lower()
+                            and "camera disconnected" not in err.lower()
+                        ):
                             self._force_ffmpeg_fallback = True
                         self._force_device_rescan = True
                     break

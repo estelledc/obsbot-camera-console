@@ -285,6 +285,115 @@ class TestUnit(unittest.TestCase):
         self.assertEqual(w._subscribers, 0)
         self.assertIsNone(q.get_nowait())
 
+    def test_hotplug_strict_usb_and_device_id_guards(self) -> None:
+        from obsbot_console.platform_media import resolve_device
+        from obsbot_console.uvc import OBSBOTUVCController, UVCError
+
+        # Strict USB binding must never fall back to libusb_open_device_with_vid_pid when unplugged
+        uvc = OBSBOTUVCController(usb_bus=None, usb_address=None, strict_usb_binding=True)
+        uvc._lib = object()  # type: ignore[assignment]
+        with self.assertRaises(UVCError):
+            uvc._ensure_handle()
+
+        # Strict device_id must never steal another identical-name camera when target uniqueID is absent
+        devs = [{"index": 0, "name": "OBSBOT Tiny SE StreamCamera", "device_id": "0x21400003564feff"}]
+        self.assertIsNone(
+            resolve_device(
+                devs,
+                "OBSBOT Tiny SE StreamCamera",
+                preferred_index=0,
+                preferred_device_id="0x31000003564feff",
+                strict_device_id=True,
+            )
+        )
+        self.assertEqual(
+            resolve_device(
+                devs,
+                "OBSBOT Tiny SE StreamCamera",
+                preferred_device_id="0x21400003564feff",
+                strict_device_id=True,
+            )["index"],
+            0,
+        )
+
+    def test_hotplug_discover_pure_unplug_and_port_swap_by_serial(self) -> None:
+        from unittest import mock
+        from obsbot_console import http_api
+
+        cfg = ConsoleConfig(
+            cameras=[
+                CameraSlotConfig(
+                    id="cam1",
+                    label="CAM 1",
+                    video_index=0,
+                    video_device_id="0x21400003564feff",
+                    audio_index=1,
+                    usb_bus=2,
+                    usb_address=3,
+                    usb_serial="SN_CAM1",
+                ),
+                CameraSlotConfig(
+                    id="cam2",
+                    label="CAM 2",
+                    video_index=1,
+                    video_device_id="0x31000003564feff",
+                    audio_index=2,
+                    usb_bus=3,
+                    usb_address=1,
+                    usb_serial="SN_CAM2",
+                ),
+            ]
+        )
+
+        # 1) Unplug cam2: cfg.cameras must NOT be mutated in place, and cam2 must become cleanly unbound
+        cap_1 = {
+            "backend": "avfoundation",
+            "video": [{"index": 0, "name": "OBSBOT Tiny SE StreamCamera", "device_id": "0x21400003564feff", "usb_bus": 2}],
+            "audio": [{"index": 1, "name": "OBSBOT Tiny SE Microphone"}],
+        }
+        usb_1 = [{"vid": 0x3564, "pid": 0xFEFF, "usb_bus": 2, "usb_address": 3}]
+        with mock.patch.object(http_api, "list_capture_devices", return_value=cap_1), \
+             mock.patch.object(http_api, "enumerate_obsbot_usb_devices", return_value=usb_1), \
+             mock.patch.object(http_api, "_probe_usb_serial", side_effect=lambda _c, ud: "SN_CAM1" if ud["usb_bus"] == 2 else ""):
+            slots = http_api.discover_camera_slots(cfg, force=True)
+
+        # Original cfg.cameras[1] untouched (pure discovery!)
+        self.assertEqual(cfg.cameras[1].usb_bus, 3)
+        self.assertEqual(slots[0].usb_bus, 2)
+        self.assertEqual(slots[0].video_device_id, "0x21400003564feff")
+        self.assertIsNone(slots[1].usb_bus)
+        self.assertIsNone(slots[1].video_index)
+        self.assertEqual(slots[1].video_device_id, "")
+        self.assertEqual(slots[1].usb_serial, "SN_CAM2")
+
+        # 2) Replug both cameras with SWAPPED USB ports: hardware serial keeps cam1/cam2 from swapping!
+        cap_swapped = {
+            "backend": "avfoundation",
+            "video": [
+                {"index": 0, "name": "OBSBOT Tiny SE StreamCamera", "device_id": "0x31000003564feff", "usb_bus": 3},
+                {"index": 1, "name": "OBSBOT Tiny SE StreamCamera", "device_id": "0x21400003564feff", "usb_bus": 2},
+            ],
+            "audio": [
+                {"index": 1, "name": "OBSBOT Tiny SE Microphone"},
+                {"index": 2, "name": "OBSBOT Tiny SE Microphone"},
+            ],
+        }
+        usb_swapped = [
+            {"vid": 0x3564, "pid": 0xFEFF, "usb_bus": 3, "usb_address": 5},
+            {"vid": 0x3564, "pid": 0xFEFF, "usb_bus": 2, "usb_address": 7},
+        ]
+        with mock.patch.object(http_api, "list_capture_devices", return_value=cap_swapped), \
+             mock.patch.object(http_api, "enumerate_obsbot_usb_devices", return_value=usb_swapped), \
+             mock.patch.object(http_api, "_probe_usb_serial", side_effect=lambda _c, ud: "SN_CAM1" if ud["usb_bus"] == 3 else "SN_CAM2"):
+            slots2 = http_api.discover_camera_slots(cfg, force=True)
+
+        self.assertEqual(slots2[0].id, "cam1")
+        self.assertEqual((slots2[0].usb_bus, slots2[0].usb_address), (3, 5))
+        self.assertEqual(slots2[0].video_device_id, "0x31000003564feff")
+        self.assertEqual(slots2[1].id, "cam2")
+        self.assertEqual((slots2[1].usb_bus, slots2[1].usb_address), (2, 7))
+        self.assertEqual(slots2[1].video_device_id, "0x21400003564feff")
+
 
 if __name__ == "__main__":
     unittest.main()

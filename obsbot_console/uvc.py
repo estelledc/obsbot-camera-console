@@ -171,12 +171,14 @@ class OBSBOTUVCController:
         libusb_path: str | None = None,
         usb_bus: int | None = None,
         usb_address: int | None = None,
+        strict_usb_binding: bool = False,
     ):
         self.vid = vid
         self.pid = pid
         self.libusb_path = libusb_path or find_libusb()
         self.usb_bus = usb_bus
         self.usb_address = usb_address
+        self.strict_usb_binding = strict_usb_binding
         self._lock = threading.RLock()
         self._lib: ctypes.CDLL | None = None
         self._ctx: ctypes.c_void_p | None = None
@@ -239,6 +241,10 @@ class OBSBOTUVCController:
                 raise UVCError(
                     f"OBSBOT USB device (VID 0x{self.vid:04x}, bus={self.usb_bus}, addr={self.usb_address}) not connected."
                 )
+        elif self.strict_usb_binding:
+            raise UVCError(
+                f"OBSBOT USB device (VID 0x{self.vid:04x}) is currently unplugged (no USB bus/address bound)."
+            )
         else:
             h = lib.libusb_open_device_with_vid_pid(self._ctx, self.vid, self.pid)
             if not h:

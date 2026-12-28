@@ -253,11 +253,14 @@ def resolve_device(
     preferred_index: int | None = None,
     occurrence: int = 0,
     preferred_device_id: str | None = None,
+    strict_device_id: bool = False,
 ) -> dict[str, Any] | None:
     if preferred_device_id:
         for d in devices:
             if str(d.get("device_id") or "") == preferred_device_id or str(d.get("unique_id") or "") == preferred_device_id:
                 return d
+        if strict_device_id:
+            return None
     if preferred_index is not None:
         for d in devices:
             if d["index"] == preferred_index:

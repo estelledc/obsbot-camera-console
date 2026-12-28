@@ -175,6 +175,28 @@ session.addOutput(output)
 session.commitConfiguration()
 session.startRunning()
 
+// Exit immediately on USB unplug or capture runtime error instead of stalling until watchdog timeout
+let disconnectObserver = NotificationCenter.default.addObserver(
+    forName: AVCaptureDevice.wasDisconnectedNotification,
+    object: device,
+    queue: nil
+) { _ in
+    fputs("error: camera disconnected (\(uniqueID))\n", stderr)
+    session.stopRunning()
+    exit(4)
+}
+let runtimeErrObserver = NotificationCenter.default.addObserver(
+    forName: AVCaptureSession.runtimeErrorNotification,
+    object: session,
+    queue: nil
+) { note in
+    let desc = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "runtime error"
+    fputs("error: capture session runtime error (\(uniqueID)): \(desc)\n", stderr)
+    session.stopRunning()
+    exit(5)
+}
+_ = (disconnectObserver, runtimeErrObserver)
+
 let sigQueue = DispatchQueue(label: "obsbot.capture.signals")
 let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
 let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
