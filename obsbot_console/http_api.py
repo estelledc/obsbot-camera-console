@@ -942,8 +942,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                                 cam.slot.usb_serial, other.slot.usb_serial = other.slot.usb_serial, cam.slot.usb_serial
                                 cam.uvc.rebind_usb(cam.slot.usb_bus, cam.slot.usb_address)
                                 other.uvc.rebind_usb(other.slot.usb_bus, other.slot.usb_address)
-                                cam.xu._sys_cache = None
-                                other.xu._sys_cache = None
+                                cam.xu.invalidate_cache()
+                                other.xu.invalidate_cache()
                                 time.sleep(0.25)
                                 if cam_was_running:
                                     cam.worker.start()
@@ -974,13 +974,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                                             cam.slot.usb_address = ud["usb_address"]
                                             cam.slot.usb_serial = ""
                                             cam.uvc.rebind_usb(ud["usb_bus"], ud["usb_address"])
-                                            cam.xu._sys_cache = None
+                                            cam.xu.invalidate_cache()
                                     else:
                                         cam.slot.usb_bus = -1
                                         cam.slot.usb_address = -1
                                         cam.slot.usb_serial = ""
                                         cam.uvc.rebind_usb(-1, -1)
-                                        cam.xu._sys_cache = None
+                                        cam.xu.invalidate_cache()
                                 except Exception:
                                     pass
                     if "audio_index" in body:
@@ -1072,10 +1072,18 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/ptz/home/save":
-                targets = self.st.ordered_cameras() if body.get("all") else [self._resolve_cam(query, body)]
+                save_all = bool(body.get("all"))
+                targets = self.st.ordered_cameras() if save_all else [self._resolve_cam(query, body)]
                 saved: dict[str, Any] = {}
+                errors: dict[str, str] = {}
                 for cam in targets:
-                    ptz = cam.uvc.get_ptz()
+                    try:
+                        ptz = cam.uvc.get_ptz()
+                    except UVCError as exc:
+                        if not save_all:
+                            raise
+                        errors[cam.slot.id] = str(exc)
+                        continue
                     zf = None
                     try:
                         zf = cam.xu.get_zoom_factor()
@@ -1089,8 +1097,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     }
                     cam.slot.home_ptz = home
                     saved[cam.slot.id] = home
-                save_config(self.st.cfg)
-                self._send_json({"ok": True, "saved": saved, "cameras": [c.status_dict() for c in self.st.ordered_cameras()]})
+                if saved:
+                    save_config(self.st.cfg)
+                self._send_json({
+                    "ok": len(saved) > 0,
+                    "saved": saved,
+                    "errors": errors,
+                    "cameras": [c.status_dict() for c in self.st.ordered_cameras()],
+                }, 200 if saved else 500)
                 return
 
             if path == "/api/ptz/home/goto":
@@ -1265,6 +1279,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
             if path == "/api/stream/quality":
                 cam = self._resolve_cam(query, body)
+                if cam.media.recording_status().get("recording"):
+                    self._send_json({"ok": False, "error": "请先停止录像再切换画质或帧率"}, 400)
+                    return
                 q = body.get("quality")
                 if q is not None:
                     if q not in QUALITY_PRESETS:

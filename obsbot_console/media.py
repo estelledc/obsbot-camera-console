@@ -206,12 +206,15 @@ class MediaManager:
             v_pref = self.slot.video_index if self.slot else None
             v_dev_id = (self.slot.video_device_id or None) if self.slot else None
             a_pref = self.slot.audio_index if self.slot else None
+            if self.slot is not None and v_pref is None and not v_dev_id:
+                raise RuntimeError(f"Camera '{self.camera_id}' is disconnected (cannot start recording)")
             vdev = resolve_device(
                 devs["video"],
                 v_name,
                 preferred_index=v_pref,
                 occurrence=self._occurrence,
                 preferred_device_id=v_dev_id,
+                strict_device_id=bool(self.slot is not None and v_dev_id),
             )
             if vdev is None:
                 raise RuntimeError(f"Video device '{v_name}' not found ({backend})")

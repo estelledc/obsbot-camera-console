@@ -868,7 +868,19 @@ function updateCameraCardUI(cam) {
   const ph = card.querySelector("[data-role='ph']");
   const img = card.querySelector("[data-role='img']");
   const permDenied = Boolean(st.last_error && st.last_error.toLowerCase().includes("permission denied"));
-  if (st.running && st.fps_actual > 0) {
+  const isConnected = Boolean(cam.device && cam.device.connected);
+  if (!isConnected) {
+    hudFps.textContent = "已断开 · 等待重连";
+    if (ph) {
+      ph.innerHTML = `<b>相机已断开</b><br><span style="font-size:12px;color:var(--muted)">插线后约需 5~8 秒硬件自检，将自动恢复</span>`;
+      ph.style.display = "block";
+    }
+    if (img && img.style.display !== "none") {
+      img.onerror = null;
+      img.src = "";
+      img.style.display = "none";
+    }
+  } else if (st.running && st.fps_actual > 0) {
     hudFps.textContent = `${st.resolution} · ${st.fps_actual}fps`;
   } else if (permDenied) {
     hudFps.textContent = "缺少相机权限";
@@ -929,9 +941,9 @@ function updateCameraCardUI(cam) {
   const pillLbl = document.querySelector(`[data-pill-label="${cam.id}"]`);
   if (pillLbl) pillLbl.textContent = cam.label;
 
-  // Auto-reconnect browser MJPEG if stalled, stopped, or broken <img> (naturalWidth === 0 while backend has frames)
+  // Auto-reconnect browser MJPEG if stalled, stopped, or broken <img> (only when camera is connected)
   const imgBroken = Boolean(img && img.style.display === "block" && img.complete && img.naturalWidth === 0 && st.running && st.frame_seq > 0);
-  if (streamEnabled[cam.id] && !st.restarting && !permDenied && (imgBroken || (st.frame_age_sec !== null && st.frame_age_sec > 10) || !st.running)) {
+  if (isConnected && streamEnabled[cam.id] && !st.restarting && !permDenied && (imgBroken || (st.frame_age_sec !== null && st.frame_age_sec > 10) || !st.running)) {
     const now = Date.now();
     if (now - (lastStallReload[cam.id] || 0) > 6000) {
       lastStallReload[cam.id] = now;
@@ -948,8 +960,9 @@ window.addEventListener("beforeunload", () => {
 });
 
 function syncHandAllButton() {
-  const allHand = cameras.length > 0 && cameras.every(c => c.device && c.device.ai_mode === "hand");
-  $("btnHandAll").textContent = allHand ? "手部追踪 ✓（全开）" : (cameras.length > 1 ? "双路手部追踪" : "手部追踪");
+  const onlineCams = cameras.filter(c => c.device && c.device.connected);
+  const allHand = onlineCams.length > 0 && onlineCams.every(c => c.device.ai_mode === "hand");
+  $("btnHandAll").textContent = allHand ? "手部追踪 ✓（全开）" : (onlineCams.length > 1 ? "双路手部追踪" : "手部追踪");
   $("btnHandAll").className = allHand ? "feature-btn primary" : "feature-btn";
 }
 
@@ -997,39 +1010,43 @@ function syncPtzUI(camId, ptz) {
 }
 
 $("btnHandAll").onclick = async () => {
-  const allHand = cameras.length > 0 && cameras.every(c => c.device && c.device.ai_mode === "hand");
+  const onlineCams = cameras.filter(c => c.device && c.device.connected);
+  if (!onlineCams.length) { toast("暂无在线相机"); return; }
+  const allHand = onlineCams.every(c => c.device.ai_mode === "hand");
   const targetMode = allHand ? "off" : "hand";
-  const prevModes = Object.fromEntries(cameras.map(c => [c.id, (c.device && c.device.ai_mode) || "off"]));
-  for (const c of cameras) syncCameraAiModeUI(c.id, targetMode);
+  const prevModes = Object.fromEntries(onlineCams.map(c => [c.id, (c.device && c.device.ai_mode) || "off"]));
+  for (const c of onlineCams) syncCameraAiModeUI(c.id, targetMode);
   try {
-    const results = await Promise.all(cameras.map(c =>
+    const results = await Promise.all(onlineCams.map(c =>
       api("/api/vendor/set", { method: "POST", body: JSON.stringify({ cam: c.id, ai_mode: targetMode }) })
     ));
     results.forEach((d, i) => {
-      const cid = cameras[i]?.id;
+      const cid = onlineCams[i]?.id;
       if (cid && d.vendor) {
         vendorCache[cid] = d.vendor;
         syncCameraAiModeUI(cid, d.vendor.ai_mode || targetMode);
         if (cid === activeCamId) applyVendorUI(d.vendor);
       }
     });
-    toast(targetMode === "hand" ? "已为全部相机开启手部追踪" : "已关闭全部相机的手部追踪");
+    toast(targetMode === "hand" ? "已为在线相机开启手部追踪" : "已关闭在线相机的手部追踪");
   } catch (e) {
-    for (const c of cameras) syncCameraAiModeUI(c.id, prevModes[c.id]);
+    for (const c of onlineCams) syncCameraAiModeUI(c.id, prevModes[c.id]);
     toast("批量切换手部追踪失败：" + e.message);
   }
 };
 
 $("btnCenterAll").onclick = async () => {
+  const onlineCams = cameras.filter(c => c.device && c.device.connected);
+  if (!onlineCams.length) { toast("暂无在线相机"); return; }
   try {
-    const results = await Promise.all(cameras.map(c =>
+    const results = await Promise.all(onlineCams.map(c =>
       api("/api/ptz/home/goto", { method: "POST", body: JSON.stringify({ cam: c.id }) })
     ));
     results.forEach((r, i) => {
-      if (cameras[i] && r.ptz) syncPtzUI(cameras[i].id, r.ptz);
+      if (onlineCams[i] && r.ptz) syncPtzUI(onlineCams[i].id, r.ptz);
     });
     const anyCustom = results.some(r => r.used_custom_home);
-    toast(anyCustom ? "已将全部相机复位到各自设定的复位点" : "已将全部相机回中并复位变焦");
+    toast(anyCustom ? "已将在线相机复位到各自设定的复位点" : "已将在线相机回中并复位变焦");
   } catch (e) { toast("全部复位失败：" + e.message); }
 };
 
