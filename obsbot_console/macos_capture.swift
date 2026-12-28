@@ -6,7 +6,7 @@ import Foundation
 var uniqueID = ""
 var targetW: Int32 = 1280
 var targetH: Int32 = 720
-var targetFPS: Double = 30.0
+var targetFPS: Double = 60.0
 var jpegQuality: CGFloat = 0.82
 
 var idx = 1

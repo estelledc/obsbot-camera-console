@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Default capture quality is now **720p60**. In a [Tiny SE preview test](docs/BENCHMARK_REPORT.md#preview-720p60), switching from 30 to 60 fps eliminated repeated long frame gaps in a detailed scene. New cameras inherit the global quality setting. Existing cameras keep their saved presets, including `720p30`.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

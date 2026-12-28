@@ -29,6 +29,8 @@ OBSBOT_KNOWN_PIDS = {
     0xFEFA: "OBSBOT Meet 2",
 }
 
+# Tiny SE preview stalled at 720p30 in detailed scenes. See docs/BENCHMARK_REPORT.md.
+DEFAULT_QUALITY = "720p60"
 QUALITY_PRESETS: dict[str, dict[str, Any]] = {
     "1080p100": {"width": 1920, "height": 1080, "fps": 100, "label": "1080p 100fps"},
     "1080p60": {"width": 1920, "height": 1080, "fps": 60, "label": "1080p 60fps"},
@@ -122,12 +124,12 @@ class CameraSlotConfig:
     usb_bus: int | None = None
     usb_address: int | None = None
     usb_serial: str = ""
-    quality: str = "720p30"
+    quality: str = DEFAULT_QUALITY
     mjpeg_quality: int = 4
     home_ptz: dict[str, Any] | None = None
 
     def quality_spec(self) -> dict[str, Any]:
-        return QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS["720p30"])
+        return QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS[DEFAULT_QUALITY])
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -141,7 +143,7 @@ class ConsoleConfig:
     pid: int = 0xFEFF
     video_device_name: str = "OBSBOT Tiny SE StreamCamera"
     audio_device_name: str = "OBSBOT Tiny SE Microphone"
-    quality: str = "720p30"
+    quality: str = DEFAULT_QUALITY
     mjpeg_quality: int = 4
     idle_stop_sec: int = 20
     ffmpeg_bin: str = ""
@@ -158,7 +160,7 @@ class ConsoleConfig:
         return self.libusb_path or find_libusb()
 
     def quality_spec(self) -> dict[str, Any]:
-        return QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS["720p30"])
+        return QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS[DEFAULT_QUALITY])
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

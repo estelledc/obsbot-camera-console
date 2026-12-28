@@ -61,6 +61,12 @@ cd obsbot-camera-console
 ./start.sh ctl status --pretty
 ```
 
+### Why 720p60 is the default
+
+New cameras default to **720p60**. In a [Tiny SE test on macOS](docs/BENCHMARK_REPORT.md#preview-720p60), a detailed scene at 720p30 produced 34 frame gaps over 80 ms in 15 seconds. At 720p60 the camera delivered 60 fps with no such gaps. Both cameras also sustained 60 fps together. We chose 60 over 120 because it eliminated those pauses while sending about half as much MJPEG data.
+
+Upgrading preserves saved per-camera settings. To switch an existing camera, select **720p 60fps** in its quality menu. If your device or connection cannot sustain 60 fps, **720p 30fps** remains available.
+
 ### Keyboard Shortcuts (Web UI)
 
 - `1` / `2`: Switch active control camera
@@ -131,7 +137,7 @@ cd obsbot-camera-console
 | --- | --- | --- |
 | `OBSBOT_LISTEN_HOST` | `127.0.0.1` | Local HTTP bind address (keep loopback for safety) |
 | `OBSBOT_PORT` | `8766` | Local HTTP listen port |
-| `OBSBOT_QUALITY` | `720p30` | Default preview quality (`1080p100`, `1080p60`, `1080p30`, `720p120`, `720p60`, `720p30`, `480p30`) |
+| `OBSBOT_QUALITY` | `720p60` | Default for newly discovered cameras (`1080p100`, `1080p60`, `1080p30`, `720p120`, `720p60`, `720p30`, `480p30`) |
 | `OBSBOT_MJPEG_QUALITY` | `4` | `ffmpeg -q:v` JPEG quality (`1` best – `15` smallest) |
 | `OBSBOT_FFMPEG` | auto-detect | Explicit path to `ffmpeg` binary |
 | `OBSBOT_LIBUSB` | auto-detect | Explicit path to `libusb-1.0` shared library |

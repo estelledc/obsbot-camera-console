@@ -42,9 +42,32 @@ class TestUnit(unittest.TestCase):
         cfg = ConsoleConfig()
         self.assertEqual(cfg.listen_host, "127.0.0.1")
         self.assertEqual(cfg.listen_port, 8766)
-        self.assertEqual(cfg.quality, "720p30")
-        self.assertEqual(cfg.quality_spec()["width"], 1280)
-        self.assertEqual(cfg.quality_spec()["fps"], 30)
+        for config in (cfg, CameraSlotConfig()):
+            self.assertEqual(config.quality, "720p60")
+            spec = config.quality_spec()
+            self.assertEqual((spec["width"], spec["height"], spec["fps"]), (1280, 720, 60))
+            config.quality = "unknown"
+            self.assertEqual(config.quality_spec(), spec)
+
+    def test_discovery_quality_defaults_and_overrides(self) -> None:
+        from unittest import mock
+        from obsbot_console import http_api
+        from obsbot_console.worker import StreamMjpegWorker
+
+        devices = {"video": [{"index": i, "name": "OBSBOT Tiny SE"} for i in range(2)]}
+        cfg = ConsoleConfig(ffmpeg_bin="ffmpeg", libusb_path="libusb")
+        with mock.patch.object(http_api, "list_capture_devices", return_value=devices), \
+                mock.patch.object(http_api, "enumerate_obsbot_usb_devices", return_value=[]):
+            slots = http_api.discover_camera_slots(cfg)
+            self.assertEqual([s.quality for s in slots], ["720p60", "720p60"])
+            for slot in slots:
+                worker = StreamMjpegWorker(cfg, slot=slot)
+                self.assertEqual(worker.status()["target_fps"], 60)
+
+            cfg.cameras = [CameraSlotConfig(quality="720p30")]
+            cfg.quality = "1080p30"
+            slots = http_api.discover_camera_slots(cfg, force=True)
+            self.assertEqual([s.quality for s in slots], ["720p30", "1080p30"])
 
     def test_presets_roundtrip(self) -> None:
         tmp = ROOT / "tests" / "_tmp_presets.json"
@@ -121,6 +144,7 @@ class TestUnit(unittest.TestCase):
             self.assertEqual(loaded.view_mode, "pip")
             self.assertEqual(len(loaded.cameras), 2)
             self.assertEqual(loaded.cameras[0].label, "Left")
+            self.assertEqual(loaded.cameras[0].quality, "720p30")
             self.assertEqual(loaded.cameras[0].home_ptz, {"pan_deg": -25.0, "tilt_deg": 10.0, "zoom": 0, "zoom_factor": 1.2})
             self.assertIsNone(loaded.cameras[1].home_ptz)
             self.assertEqual(loaded.cameras[1].usb_bus, 3)

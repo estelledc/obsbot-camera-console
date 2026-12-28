@@ -109,7 +109,7 @@ def discover_camera_slots(
                 pid=cfg.pid,
                 video_device_name=cfg.video_device_name,
                 audio_device_name=cfg.audio_device_name,
-                quality="720p30",
+                quality=cfg.quality,
                 mjpeg_quality=4,
             )
         raw_slots.append(slot)
