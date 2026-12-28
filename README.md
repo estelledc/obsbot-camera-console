@@ -25,7 +25,7 @@ Control every hardware capability directly over USB via `libusb-1.0` (standard U
 - **Multi-Camera & Dual Identical OBSBOT Support**:
   - Automatic discovery and independent streaming (`/stream/<cam_id>.mjpg`) for 1, 2, or more OBSBOT cameras (even identical models with the same device name).
   - Hardware-verified video ↔ USB controller binding via macOS CoreMediaIO `uniqueID` (`locationID >> 24`) and Linux `v4l2` `busnum`, preventing same-name camera collisions or swapped PTZ controls.
-  - Web UI supports **Split (2-up)**, **PiP**, and **Single** views, click / `1` / `2` focus switching, per-camera quality & microphone binding (or mute), LED identify blink, and one-click synchronized dual MP4 recording (~14 ms sync skew).
+  - Web UI supports **Split (2-up)**, **PiP**, and **Single** views, click / `1` / `2` focus switching, per-camera quality & microphone binding (or mute), LED identify blink, and one-click [dual MP4 recording](docs/BENCHMARK_REPORT.md#recording-720p60).
 - **Cross-Platform Capture Abstraction**: Supports macOS (`avfoundation` with `-pixel_format nv12` & `uniqueID`), Linux (`v4l2` + ALSA/PulseAudio), and Windows (`dshow`).
 - **Low-Latency Shared Video Fan-Out & Lossless-Safe Recording**:
   - Per-camera shared `ffmpeg` (`-fps_mode passthrough`) MJPEG stream supporting up to **1080p 100fps** and **720p 120fps**, with 20s idle auto-stop.
@@ -64,6 +64,8 @@ cd obsbot-camera-console
 ### Why 720p60 is the default
 
 New cameras default to **720p60**. In a [Tiny SE test on macOS](docs/BENCHMARK_REPORT.md#preview-720p60), a detailed scene at 720p30 produced 34 frame gaps over 80 ms in 15 seconds. At 720p60 the camera delivered 60 fps with no such gaps. Both cameras also sustained 60 fps together. We chose 60 over 120 because it eliminated those pauses while sending about half as much MJPEG data.
+
+On the macOS shared preview path, **Record All** and `rec --all` use a common video clock and each camera’s selected frame rate. A cold start waits for the cameras to settle. Check `frame_stats` in the stop response for queue drops, repeated frames and trims. [Dual recording tests](docs/BENCHMARK_REPORT.md#recording-720p60) cover file timing and estimated image offset separately. The cameras still expose independently.
 
 Upgrading preserves saved per-camera settings. To switch an existing camera, select **720p 60fps** in its quality menu. If your device or connection cannot sustain 60 fps, **720p 30fps** remains available.
 

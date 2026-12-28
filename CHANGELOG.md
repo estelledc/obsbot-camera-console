@@ -7,6 +7,11 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - Default capture quality is now **720p60**. In a [Tiny SE preview test](docs/BENCHMARK_REPORT.md#preview-720p60), switching from 30 to 60 fps eliminated repeated long frame gaps in a detailed scene. New cameras inherit the global quality setting. Existing cameras keep their saved presets, including `720p30`.
 
+### Fixed
+- Fixed intermittent 25 fps MP4 output from 60 fps MJPEG on the macOS shared capture path. FFmpeg now uses the selected rate and frame order instead of pipe arrival time.
+- Web and CLI batch recordings now wait for shared capture to warm up, use common start and stop times and drain queued frames. The stop response reports repeated, trimmed and dropped frames. See the [dual-camera results](docs/BENCHMARK_REPORT.md#recording-720p60).
+- Preserved native capture timestamps and bounded FFmpeg buffering for live microphones. Two 10-second dual-microphone retests produced 60 fps video on both cameras with continuous AAC frames and no video queue drops.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

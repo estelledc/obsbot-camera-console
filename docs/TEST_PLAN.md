@@ -48,6 +48,17 @@
 | T2.5 | `1080p30` 双路预览 + 单路录像（含麦） | 录制 4 秒，`ffprobe` 校验 | CPU%、RSS、进程数、码率 | 3 个 `ffmpeg`，音视频轨完整 |
 | T2.6 | `1080p30` 双路预览 + 双路同录（含双麦） | 同步录制 4 秒，`ffprobe` 校验 | CPU%、RSS、4 进程、两路时长差 (ms) | 时长同步差 < 150 ms，两路完整 |
 | T2.7 | `1080p30` 双路预览 + 双路静音同录 | `with_audio=false` 同步录制 4 秒 | 对比 T2.6 的 CPU/码率差异 | 无音频轨，同步差 < 150 ms |
+| T2.8 | macOS 共享预览，`720p60` 双路同录 | 静音录制 15、30、60 秒，另测带麦 10 秒 | 两路视频 PTS、实际解码帧数、`frame_stats`、音视频轨时长 | 60 fps、视频时长差不超过 1 帧、队列零丢帧、解码帧数等于提交帧数。补帧和裁帧单列 |
+| T2.9 | 新建采集进程，`720p60` 双路静音 | `python3 obsbotctl.py rec --all --no-audio --duration 8` | 检查预热和共同起止时间 | 两路各约 480 帧，时长差不超过 1 帧 |
+
+用以下命令核对各文件。用视频轨帧数除以视频轨时长核算帧率，检查相邻视频帧 PTS 间隔是否接近 16.67 ms。另行核对画面内容和采集时刻，方法见[双录实测](BENCHMARK_REPORT.md#recording-720p60)。
+
+```sh
+ffprobe -v error -count_frames -show_entries stream=codec_name,start_time,duration,avg_frame_rate,nb_read_frames -of compact clip.mp4
+ffprobe -v error -select_streams v:0 -show_entries frame=best_effort_timestamp_time -of csv=p=0 clip.mp4
+ffprobe -v error -select_streams a:0 -show_entries frame=pts_time,nb_samples -of csv=p=0 clip.mp4
+ffmpeg -v error -xerror -i clip.mp4 -map 0 -f null -
+```
 
 ### T3：AI 与硬件功能延迟及算力影响测试
 

@@ -25,7 +25,7 @@
 - **多摄 / 双路同款 OBSBOT 深度支持**：
   - 自动发现并独立推流（`/stream/<cam_id>.mjpg`）多台同款或不同款 OBSBOT，支持 **并排 / 主副 / 单路** 视图一键切换、点击或 `1`/`2` 快捷键切换焦点控制。
   - 通过 macOS CoreMediaIO `uniqueID`（`locationID >> 24`）与 Linux `v4l2` `busnum` 自动将每路视频精准绑定到对应的物理 USB 控制句柄，彻底避免同款多机画面与云台错位或花屏。
-  - 支持每路独立画质、独立麦克风绑定（含静音）、机身闪灯识别、单路独立录像以及**一键双路并发同录**（实测同步误差约 `14 ms`）。
+  - 支持每路独立画质、独立麦克风绑定（含静音）、机身闪灯识别、单路独立录像以及[**一键双路并发同录**](docs/BENCHMARK_REPORT.md#recording-720p60)。
 - **跨平台采集抽象**：支持 macOS（`avfoundation` + `-pixel_format nv12` + `uniqueID`）、Linux（`v4l2` + ALSA/PulseAudio）与 Windows（`dshow`）。
 - **低延迟共享流 & 防掉电录像**：
   - 每路独立共享 `ffmpeg`（`-fps_mode passthrough`）MJPEG 预览，支持最高 **1080p 100fps** 与 **720p 120fps**，无人观看 20 秒自动停流。
@@ -64,6 +64,8 @@ cd obsbot-camera-console
 ### 为什么默认使用 720p60
 
 新机位默认使用 **720p60**。在 [macOS 双台 Tiny SE 实测](docs/BENCHMARK_REPORT.md#preview-720p60)中，画面细节较多时，720p30 在 15 秒内出现了 34 次超过 80 毫秒的帧间隔。切换到 720p60 后，实收达到 60 fps，这类停顿降为零。两台同时预览也都跑到了 60 fps。720p120 同样流畅，但实测预览数据量约为 720p60 的两倍。
+
+macOS 复用预览流录制时，网页同录和 `rec --all` 共用视频时钟，按各机位设置的帧率输出。冷启动会先等待相机稳定。停止录像返回的 `frame_stats` 会列出队列丢帧、补帧和裁帧数。两台相机仍然独立曝光，详见[双录实测的文件时长差与画面偏差](docs/BENCHMARK_REPORT.md#recording-720p60)。
 
 升级会保留各机位已保存的画质。已有机位可在控制台的画质菜单中逐台选择 **720p 60fps**。设备或网络带宽有限时，仍可选择 **720p 30fps**。
 

@@ -35,6 +35,7 @@ from .config import (
     save_presets,
 )
 from .media import MediaManager
+from .recording import RecordingClock
 from .platform_media import detect_capture_backend, list_capture_devices, open_folder_in_file_manager
 from .uvc import OBSBOTUVCController, UVCError, enumerate_obsbot_usb_devices
 from .worker import StreamMjpegWorker
@@ -1353,9 +1354,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 errors: dict[str, str] = {}
                 lock = threading.Lock()
 
+                clock = RecordingClock()
+
                 def _start_one(c: CameraUnit) -> None:
                     try:
-                        st = c.media.start_recording(with_audio=with_audio, label=label, av_devices=av_devs)
+                        st = c.media.start_recording(with_audio=with_audio, label=label, av_devices=av_devs, clock=clock)
                         with lock:
                             results[c.slot.id] = st
                     except Exception as exc:
@@ -1367,6 +1370,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     t.start()
                 for t in threads:
                     t.join()
+                clock.begin()
                 self._send_json({
                     "ok": len(results) > 0,
                     "recordings": results,
@@ -1378,8 +1382,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 results = {}
                 lock = threading.Lock()
 
+                stop_at = time.monotonic()
+
                 def _stop_one(c: CameraUnit) -> None:
-                    st = c.media.stop_recording()
+                    st = c.media.stop_recording(stop_at)
                     with lock:
                         results[c.slot.id] = st
 

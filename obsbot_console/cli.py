@@ -12,6 +12,7 @@ from typing import Any
 from .config import QUALITY_PRESETS, CameraSlotConfig, load_config, load_presets, save_presets
 from .http_api import discover_camera_slots
 from .media import MediaManager
+from .recording import RecordingClock
 from .platform_media import detect_capture_backend, list_capture_devices
 from .uvc import OBSBOTUVCController, SCALAR_CONTROLS, UVCError, enumerate_obsbot_usb_devices
 from .worker import StreamMjpegWorker
@@ -398,9 +399,11 @@ def main(argv: list[str] | None = None) -> int:
                 started: list[tuple[CameraSlotConfig, MediaManager]] = []
                 lock = threading.Lock()
 
+                clock = RecordingClock()
+
                 def _start_rec(s: CameraSlotConfig, m: MediaManager) -> None:
                     try:
-                        m.start_recording(with_audio=not args.no_audio, label=args.label, av_devices=cap_devs)
+                        m.start_recording(with_audio=not args.no_audio, label=args.label, av_devices=cap_devs, clock=clock)
                         with lock:
                             started.append((s, m))
                     except Exception as exc:
@@ -413,11 +416,13 @@ def main(argv: list[str] | None = None) -> int:
                 for t in t_start:
                     t.join()
 
+                clock.begin()
                 time.sleep(max(0.5, args.duration))
+                stop_at = time.monotonic()
 
                 results: dict[str, Any] = {}
                 def _stop_rec(s: CameraSlotConfig, m: MediaManager) -> None:
-                    res = m.stop_recording()
+                    res = m.stop_recording(stop_at)
                     with lock:
                         results[s.id] = res
 

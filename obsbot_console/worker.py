@@ -18,6 +18,19 @@ from .platform_media import (
 
 SOI = b"\xff\xd8"
 EOI = b"\xff\xd9"
+HEADER_LIMIT = 40
+
+
+def _frame_time(prefix: bytes) -> float | None:
+    """Only accept native PTS in the same host clock domain as monotonic()."""
+    if prefix.startswith(b"PTS ") and prefix.endswith(b"\n"):
+        try:
+            pts = float(prefix[4:-1])
+        except ValueError:
+            return None
+        if abs(time.monotonic() - pts) < 2:
+            return pts
+    return None
 
 
 def list_avfoundation_devices(ffmpeg_bin: str) -> dict[str, Any]:
@@ -57,7 +70,7 @@ class StreamMjpegWorker:
         self._stop_event = threading.Event()
         self._gen: int = 0
         self._subscribers = 0
-        self._frame_sinks: list[Callable[[bytes], None]] = []
+        self._frame_sinks: list[Callable[[bytes, float | None], None]] = []
         self._last_client_ts = 0.0
         self._frame: bytes = b""
         self._frame_seq: int = 0
@@ -191,12 +204,12 @@ class StreamMjpegWorker:
             self._subscribers = max(0, self._subscribers - 1)
             self._last_client_ts = time.time()
 
-    def add_frame_sink(self, sink: Callable[[bytes], None]) -> None:
+    def add_frame_sink(self, sink: Callable[[bytes, float | None], None]) -> None:
         with self._lock:
             if sink not in self._frame_sinks:
                 self._frame_sinks.append(sink)
 
-    def remove_frame_sink(self, sink: Callable[[bytes], None]) -> None:
+    def remove_frame_sink(self, sink: Callable[[bytes, float | None], None]) -> None:
         with self._lock:
             if sink in self._frame_sinks:
                 self._frame_sinks.remove(sink)
@@ -229,6 +242,7 @@ class StreamMjpegWorker:
                 jq = max(0.45, min(0.95, 1.0 - self._mjpeg_quality() * 0.04))
                 return [
                     helper,
+                    "--frame-times",
                     "--unique-id", str(video_dev["unique_id"]),
                     "--width", str(spec["width"]),
                     "--height", str(spec["height"]),
@@ -385,14 +399,16 @@ class StreamMjpegWorker:
                 while True:
                     s = buf.find(SOI)
                     if s < 0:
-                        if len(buf) > 2:
-                            del buf[:-2]
+                        # A header or the first SOI byte can straddle reads.
+                        if len(buf) > HEADER_LIMIT:
+                            del buf[:-HEADER_LIMIT]
                         break
                     e = buf.find(EOI, s + 2)
                     if e < 0:
-                        if s > 0:
-                            del buf[:s]
+                        if s > HEADER_LIMIT:
+                            del buf[:s - HEADER_LIMIT]
                         break
+                    pts = _frame_time(buf[:s]) if used_native_helper else None
                     frame = bytes(buf[s : e + 2])
                     del buf[: e + 2]
                     got_any_frame = True
@@ -417,7 +433,7 @@ class StreamMjpegWorker:
                         self._cond.notify_all()
                     for sink in sinks:
                         try:
-                            sink(frame)
+                            sink(frame, pts)
                         except Exception:
                             pass
         except Exception as exc:

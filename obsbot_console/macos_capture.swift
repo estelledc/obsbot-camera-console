@@ -8,11 +8,15 @@ var targetW: Int32 = 1280
 var targetH: Int32 = 720
 var targetFPS: Double = 60.0
 var jpegQuality: CGFloat = 0.82
+var emitFrameTimes = false
 
 var idx = 1
 let args = CommandLine.arguments
 while idx < args.count {
     switch args[idx] {
+    case "--frame-times":
+        emitFrameTimes = true
+        idx += 1
     case "--unique-id":
         if idx + 1 < args.count { uniqueID = args[idx + 1]; idx += 2 } else { idx += 1 }
     case "--width":
@@ -68,8 +72,10 @@ final class FrameDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     let colorSpace = CGColorSpaceCreateDeviceRGB()
     let options: [CIImageRepresentationOption: Any]
     let outFD = STDOUT_FILENO
+    let emitTimes: Bool
 
-    init(quality: CGFloat) {
+    init(quality: CGFloat, emitTimes: Bool) {
+        self.emitTimes = emitTimes
         self.options = [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality]
     }
 
@@ -78,6 +84,13 @@ final class FrameDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         autoreleasepool {
             let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
             guard let jpeg = ciContext.jpegRepresentation(of: ciImage, colorSpace: colorSpace, options: options) else { return }
+            // Sideband prefix for the local worker only. Leave JPEG bytes intact.
+            if emitTimes {
+                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+                let header = "PTS \(pts)\n"
+                let n = header.withCString { write(outFD, $0, header.utf8.count) }
+                if n != header.utf8.count { exit(0) }
+            }
             let ok = jpeg.withUnsafeBytes { rawBuf -> Bool in
                 guard let base = rawBuf.baseAddress else { return false }
                 var written = 0
@@ -150,7 +163,7 @@ output.alwaysDiscardsLateVideoFrames = true
 output.videoSettings = [
     kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
 ]
-let delegate = FrameDelegate(quality: jpegQuality)
+let delegate = FrameDelegate(quality: jpegQuality, emitTimes: emitFrameTimes)
 let queue = DispatchQueue(label: "obsbot.capture.\(uniqueID)", qos: .userInteractive)
 output.setSampleBufferDelegate(delegate, queue: queue)
 

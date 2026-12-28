@@ -273,7 +273,8 @@ class TestUnit(unittest.TestCase):
 
         w = StreamMjpegWorker(ConsoleConfig())
         seen: list[bytes] = []
-        cb = seen.append
+        def cb(frame: bytes, _pts: float | None) -> None:
+            seen.append(frame)
         w.add_frame_sink(cb)
         w.add_frame_sink(cb)  # idempotent
         self.assertEqual(len(w._frame_sinks), 1)
@@ -281,7 +282,7 @@ class TestUnit(unittest.TestCase):
         self.assertEqual(len(w._frame_sinks), 0)
 
     def test_media_recording_crash_detaches_worker_sink(self) -> None:
-        import queue
+        from obsbot_console.recording import RecordingClock, RecordingFeed
         from obsbot_console.media import MediaManager
         from obsbot_console.worker import StreamMjpegWorker
 
@@ -294,20 +295,18 @@ class TestUnit(unittest.TestCase):
         cfg = ConsoleConfig()
         w = StreamMjpegWorker(cfg)
         m = MediaManager(cfg, w)
-        q: queue.Queue[bytes | None] = queue.Queue()
-        sink = lambda _f: None
+        sink = RecordingFeed(RecordingClock(), 60)
         w.add_frame_sink(sink)
         w._subscribers = 1
         m._rec_proc = _DeadProc()  # type: ignore[assignment]
-        m._rec_sink = sink
-        m._rec_queue = q
-        m._rec_subscribed = True
+        m._rec_feed = sink
 
         st = m.recording_status()
         self.assertFalse(st["recording"])
         self.assertEqual(len(w._frame_sinks), 0)
         self.assertEqual(w._subscribers, 0)
-        self.assertIsNone(q.get_nowait())
+        self.assertIsNotNone(sink._end)
+        self.assertIsNone(m._rec_feed)
 
     def test_hotplug_strict_usb_and_device_id_guards(self) -> None:
         from obsbot_console.platform_media import resolve_device
