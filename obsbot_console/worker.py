@@ -171,9 +171,13 @@ class StreamMjpegWorker:
                 self._cond.notify_all()
 
     def restart(self) -> None:
+        with self._lock:
+            had_proc = self._proc is not None and self._proc.poll() is None
+            self._backoff_sec = 0.8
         self.stop(keep_restarting=True)
-        # Allow OS camera driver (e.g. macOS CoreMediaIO) to release previous resolution lock cleanly
-        time.sleep(0.25)
+        # Only pause briefly if an active capture process was just terminated (macOS CoreMediaIO lock release)
+        if had_proc:
+            time.sleep(0.2)
         self.start()
 
     def subscribe(self):
@@ -437,7 +441,9 @@ class StreamMjpegWorker:
                 # Slow down retry loop when blocked by macOS Camera TCC permission denial
                 with self._lock:
                     perm_err = bool(self._last_error and "permission denied" in self._last_error.lower())
-                time.sleep(6.0 if perm_err else delay)
+                # Interruptible wait so hot-plug reconcile/restart wakes immediately (<1ms) instead of blocking t.join()
+                if self._stop_event.wait(timeout=6.0 if perm_err else delay):
+                    return
                 with self._lock:
                     if gen != self._gen:
                         return

@@ -98,13 +98,9 @@ final class FrameDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
 let session = AVCaptureSession()
 session.beginConfiguration()
-if targetW <= 640 && targetH <= 480 && session.canSetSessionPreset(.vga640x480) {
-    session.sessionPreset = .vga640x480
-} else if targetW <= 1280 && targetH <= 720 && session.canSetSessionPreset(.hd1280x720) {
-    session.sessionPreset = .hd1280x720
-} else if targetW <= 1920 && targetH <= 1080 && session.canSetSessionPreset(.hd1920x1080) {
-    session.sessionPreset = .hd1920x1080
-}
+
+var bestFormat: AVCaptureDevice.Format? = nil
+var chosenRange: AVFrameRateRange? = nil
 
 do {
     let input = try AVCaptureDeviceInput(device: device)
@@ -115,7 +111,6 @@ do {
     session.addInput(input)
 
     // Pick best matching format for targetW x targetH @ targetFPS
-    var bestFormat: AVCaptureDevice.Format? = nil
     var bestScore = Double.greatestFiniteMagnitude
     for fmt in device.formats {
         let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
@@ -135,10 +130,7 @@ do {
         }
     }
 
-    try device.lockForConfiguration()
     if let fmt = bestFormat {
-        device.activeFormat = fmt
-        var chosenRange: AVFrameRateRange? = nil
         var bestFpsDiff = Double.greatestFiniteMagnitude
         for r in fmt.videoSupportedFrameRateRanges {
             let diff = abs(r.maxFrameRate - targetFPS)
@@ -147,14 +139,9 @@ do {
                 chosenRange = r
             }
         }
-        if let r = chosenRange {
-            device.activeVideoMinFrameDuration = r.minFrameDuration
-            device.activeVideoMaxFrameDuration = r.minFrameDuration
-        }
     }
-    device.unlockForConfiguration()
 } catch {
-    fputs("error: failed to configure device \(uniqueID): \(error)\n", stderr)
+    fputs("error: failed to add input for \(uniqueID): \(error)\n", stderr)
     exit(1)
 }
 
@@ -174,6 +161,23 @@ guard session.canAddOutput(output) else {
 session.addOutput(output)
 session.commitConfiguration()
 session.startRunning()
+
+// On macOS, AVCaptureSession.startRunning() can reset activeFormat to sessionPreset (.high = 30fps);
+// lock format & frame duration AFTER startRunning() so 60/100/120fps and exact resolutions stick.
+do {
+    try device.lockForConfiguration()
+    if let fmt = bestFormat {
+        device.activeFormat = fmt
+        if let r = chosenRange {
+            device.activeVideoMinFrameDuration = r.minFrameDuration
+            device.activeVideoMaxFrameDuration = r.minFrameDuration
+        }
+    }
+    device.unlockForConfiguration()
+} catch {
+    fputs("error: failed to configure format/fps for \(uniqueID): \(error)\n", stderr)
+    exit(1)
+}
 
 // Exit immediately on USB unplug or capture runtime error instead of stalling until watchdog timeout
 let disconnectObserver = NotificationCenter.default.addObserver(

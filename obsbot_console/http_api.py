@@ -390,23 +390,23 @@ class ConsoleState:
         def _monitor() -> None:
             pending_video_retries = 0
             while not self.shutting_down:
-                time.sleep(1.0)
+                time.sleep(0.4)
                 if self.shutting_down:
                     break
                 sig = self._usb_signature()
                 if sig != self._last_usb_sig:
                     LOGGER.info("USB hot-plug change detected: %s -> %s", self._last_usb_sig, sig)
                     self._last_usb_sig = sig
-                    # Give OS (macOS CoreMediaIO / Linux udev) a moment to register the video device
-                    time.sleep(1.0)
+                    # Brief settle wait for OS video registration; follow-up retries catch slower CoreMediaIO attach
+                    time.sleep(0.35)
                     if not self.shutting_down:
                         try:
                             self.reconcile_cameras()
                         except Exception as exc:
                             LOGGER.warning("Hot-plug reconcile failed: %s", exc)
-                        pending_video_retries = 4 if self._has_pending_video_bind() else 0
+                        pending_video_retries = 12 if self._has_pending_video_bind() else 0
                 elif pending_video_retries > 0:
-                    # Retry while macOS CoreMediaIO finishes registering UVC video stream after USB attach
+                    # Fast retry (every 0.4s) while macOS CoreMediaIO finishes registering UVC video stream
                     pending_video_retries -= 1
                     try:
                         self.reconcile_cameras()
@@ -455,7 +455,11 @@ class ConsoleState:
                         or uvc_bus != slot.usb_bus
                         or uvc_addr != slot.usb_address
                     )
-                    vid_changed = (old_vidx != slot.video_index or old_vid != slot.video_device_id)
+                    vid_changed = (
+                        (old_vid != slot.video_device_id)
+                        if (old_vid and slot.video_device_id)
+                        else (old_vidx != slot.video_index or old_vid != slot.video_device_id)
+                    )
                     if usb_changed or vid_changed or old_aidx != slot.audio_index:
                         changed_any = True
                         LOGGER.info(
@@ -479,10 +483,14 @@ class ConsoleState:
                     if slot.video_index is None and not slot.video_device_id:
                         if st_w["running"]:
                             existing.worker.stop()
-                    elif (vid_changed or usb_changed) and st_w["subscribers"] > 0:
+                    elif (vid_changed or usb_changed) and slot.video_index is not None:
+                        # Pre-warm capture immediately on hot-plug even before browser's next poll attaches
                         existing.worker._force_ffmpeg_fallback = False
                         existing.worker._force_device_rescan = True
-                        existing.worker.restart()
+                        if st_w["running"] or st_w["restarting"]:
+                            existing.worker.restart()
+                        else:
+                            existing.worker.start()
                     elif not st_w["running"] and st_w["subscribers"] > 0 and slot.video_index is not None:
                         existing.worker._force_ffmpeg_fallback = False
                         existing.worker._force_device_rescan = True

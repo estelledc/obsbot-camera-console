@@ -573,7 +573,7 @@ function setCamStreamUI(camId, on, force = false) {
           img.src = "";
           img.src = `${streamPath}?t=${Date.now()}`;
         }
-      }, 2000);
+      }, 800);
     };
     img.src = "";
     img.src = `${streamPath}?t=${Date.now()}`;
@@ -1606,7 +1606,7 @@ document.addEventListener("visibilitychange", () => {
 });
 loadPresets();
 pollStatus();
-setInterval(pollStatus, 1500);
+setInterval(pollStatus, 800);
 </script>
 </body>
 </html>
