@@ -14,9 +14,12 @@ class RecordingClock:
 
     def __init__(self) -> None:
         self.start: float | None = None
+        self.deadline: float | None = None
 
-    def begin(self) -> None:
-        self.start = time.monotonic()
+    def begin(self, duration: float | None = None) -> None:
+        start = time.monotonic()
+        self.deadline = start + duration if duration is not None else None
+        self.start = start
 
     def elapsed(self) -> float:
         return time.monotonic() - self.start if self.start is not None else 0.0
@@ -55,7 +58,8 @@ class RecordingFeed:
         with self._cond:
             if self._end is not None:
                 return
-            if self._cutoff is not None and now >= self._cutoff:
+            cutoff = self._cutoff if self._cutoff is not None else self.clock.deadline
+            if cutoff is not None and now >= cutoff:
                 self._past_cutoff = True
                 self._cond.notify_all()
                 return
@@ -135,6 +139,7 @@ class RecordingFeed:
 
     def write_to(self, pipe: BinaryIO) -> None:
         pending = None
+        copies = 0
         while True:
             with self._cond:
                 self._cond.wait_for(lambda: self._queue or self._end is not None)
@@ -150,15 +155,22 @@ class RecordingFeed:
             slot = self._slot(timestamp, start)
             # Keep one pending frame. A callback close to a slot boundary
             # can land on either side even when the source cadence is perfect.
-            expected = self.submitted + int(pending is not None)
+            expected = self.submitted + copies
             if slot < expected - 1:
                 self.trimmed += 1
                 continue
+            missing = 0
+            if slot > expected:
+                missing = self._confirmed_gap(start, expected, slot - expected)
+                if missing > 2 * self.fps:
+                    raise RuntimeError("Video stalled for over two seconds")
             if pending is not None:
-                missing = 0
-                if slot > expected:
-                    missing = self._confirmed_gap(start, expected, slot - expected)
-                self._submit(pipe, pending, 1 + missing)
+                # Bound the temporal error during a real gap. Use the nearest
+                # exposure on either side, with ties going to the older frame.
+                older = (missing + 1) // 2
+                self._submit(pipe, pending, copies + older)
+                missing -= older
+            copies = 1 + missing
             pending = frame
 
         if pending is None or self.clock.start is None:
@@ -174,4 +186,4 @@ class RecordingFeed:
             with pipe:
                 self.write_to(pipe)
         except (OSError, ValueError, RuntimeError) as exc:
-            self.error = str(exc)
+            self.error = self.error or str(exc)

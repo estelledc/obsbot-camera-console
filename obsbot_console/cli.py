@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
+import math
 import sys
-import threading
-import time
 from typing import Any
 
 from .config import QUALITY_PRESETS, CameraSlotConfig, load_config, load_presets, save_presets
 from .http_api import discover_camera_slots
-from .media import MediaManager
-from .recording import RecordingClock
+from .media import MediaManager, record_for
 from .platform_media import detect_capture_backend, list_capture_devices
 from .uvc import OBSBOTUVCController, SCALAR_CONTROLS, UVCError, enumerate_obsbot_usb_devices
 from .worker import StreamMjpegWorker
@@ -190,6 +189,43 @@ def _hoist_global_flags(argv: list[str]) -> list[str]:
     return hoisted + rest
 
 
+def _console_recording(cfg, args) -> dict[str, Any] | None:
+    """Prefer the local macOS capture owner. Never retry an ambiguous POST."""
+    if sys.platform != "darwin" or cfg.listen_host not in ("127.0.0.1", "localhost", "0.0.0.0"):
+        return None
+    client = http.client.HTTPConnection("127.0.0.1", cfg.listen_port, timeout=5)
+    try:
+        try:
+            client.request("GET", "/api/status")
+        except ConnectionRefusedError:
+            return None
+        status = json.loads(client.getresponse().read())
+        if not status.get("timed_recording"):
+            raise RuntimeError("Restart the local console to enable shared recording")
+        slots = [CameraSlotConfig(**item["slot"]) for item in status["cameras"]]
+        targets = slots if args.all else [_select_slot(slots, args.cam)[1]]
+        body = {"cam": targets[0].id, "all": args.all, "duration": args.duration,
+                "with_audio": not args.no_audio, "label": args.label, "boot_id": status["boot_id"]}
+        client.close()
+        client.timeout = args.duration + 45
+        client.request("POST", "/api/record/timed", json.dumps(body), {"Content-Type": "application/json"})
+        result = json.loads(client.getresponse().read())
+        if result.get("error"):
+            raise RuntimeError(result["error"])
+        return result
+    except (OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(f"Local recording service failed: {exc}") from exc
+    finally:
+        client.close()
+
+
+def _record_result(result, args, pretty: bool) -> int:
+    if not args.all and result["ok"]:
+        cam, item = next(iter(result["recordings"].items()))
+        result = {"ok": True, "camera_id": cam, "recording": item}
+    return _emit(result, pretty, code=0 if result["ok"] else 1)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -200,6 +236,16 @@ def main(argv: list[str] | None = None) -> int:
         return _emit({"ok": True, "commands": COMMAND_CATALOG, "controls": sorted(SCALAR_CONTROLS.keys())}, pretty)
 
     cfg = load_config()
+    if args.command == "rec":
+        if not math.isfinite(args.duration):
+            return _emit({"ok": False, "error": "Invalid duration"}, pretty, code=1)
+        args.duration = max(.5, args.duration)
+        try:
+            result = _console_recording(cfg, args)
+            if result is not None:
+                return _record_result(result, args, pretty)
+        except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+            return _emit({"ok": False, "error": str(exc)}, pretty, code=1)
     slots = discover_camera_slots(cfg)
 
     if args.command == "cameras":
@@ -389,56 +435,18 @@ def main(argv: list[str] | None = None) -> int:
                 worker.stop()
 
         if args.command == "rec":
-            if args.all:
-                cap_devs = list_capture_devices(cfg.resolved_ffmpeg())
-                managers: list[tuple[CameraSlotConfig, MediaManager]] = []
-                for idx, s in enumerate(slots):
-                    w = StreamMjpegWorker(cfg, slot=s, occurrence=idx)
-                    managers.append((s, MediaManager(cfg, w, slot=s, occurrence=idx)))
-                errors: dict[str, str] = {}
-                started: list[tuple[CameraSlotConfig, MediaManager]] = []
-                lock = threading.Lock()
-
-                clock = RecordingClock()
-
-                def _start_rec(s: CameraSlotConfig, m: MediaManager) -> None:
-                    try:
-                        m.start_recording(with_audio=not args.no_audio, label=args.label, av_devices=cap_devs, clock=clock)
-                        with lock:
-                            started.append((s, m))
-                    except Exception as exc:
-                        with lock:
-                            errors[s.id] = str(exc)
-
-                t_start = [threading.Thread(target=_start_rec, args=(s, m)) for s, m in managers]
-                for t in t_start:
-                    t.start()
-                for t in t_start:
-                    t.join()
-
-                clock.begin()
-                time.sleep(max(0.5, args.duration))
-                stop_at = time.monotonic()
-
-                results: dict[str, Any] = {}
-                def _stop_rec(s: CameraSlotConfig, m: MediaManager) -> None:
-                    res = m.stop_recording(stop_at)
-                    with lock:
-                        results[s.id] = res
-
-                t_stop = [threading.Thread(target=_stop_rec, args=(s, m)) for s, m in started]
-                for t in t_stop:
-                    t.start()
-                for t in t_stop:
-                    t.join()
-                return _emit({"ok": len(results) > 0, "recordings": results, "errors": errors}, pretty, code=0 if results else 1)
-
-            worker = StreamMjpegWorker(cfg, slot=slot, occurrence=slot_idx)
-            media = MediaManager(cfg, worker, slot=slot, occurrence=slot_idx)
-            media.start_recording(with_audio=not args.no_audio, label=args.label)
-            time.sleep(max(0.5, args.duration))
-            res = media.stop_recording()
-            return _emit({"ok": True, "camera_id": slot.id, "recording": res}, pretty)
+            devices = list_capture_devices(cfg.resolved_ffmpeg())
+            managers = []
+            for idx, s in enumerate(slots):
+                if args.all or s.id == slot.id:
+                    worker = StreamMjpegWorker(cfg, slot=s, occurrence=idx)
+                    managers.append(MediaManager(cfg, worker, slot=s, occurrence=idx))
+            try:
+                result = record_for(managers, args.duration, not args.no_audio, args.label, devices)
+                return _record_result(result, args, pretty)
+            finally:
+                for m in managers:
+                    m.worker.stop()
 
         return _emit({"ok": False, "error": f"Unknown command: {args.command}"}, pretty, code=2)
     except (UVCError, RuntimeError, ValueError) as exc:

@@ -67,6 +67,8 @@ New cameras default to **720p60**. In a [Tiny SE test on macOS](docs/BENCHMARK_R
 
 On the macOS shared preview path, **Record All** and `rec --all` use a common video clock and each camera’s selected frame rate. A cold start waits for the cameras to settle. Check `frame_stats` in the stop response for queue drops, repeated frames and trims. [Dual recording tests](docs/BENCHMARK_REPORT.md#recording-720p60) cover file timing and estimated image offset separately. The cameras still expose independently.
 
+For a [30-minute dual-mic recording](docs/BENCHMARK_REPORT.md#long-recording-720p60), start the local macOS console, check both microphone bindings and run `python3 obsbotctl.py rec --all --duration 1800`. The CLI reuses the console’s preview sessions. Audio and video share a host clock. Check `audio_stats` for silence inserted during gaps and the timing error of incoming samples.
+
 Upgrading preserves saved per-camera settings. To switch an existing camera, select **720p 60fps** in its quality menu. If your device or connection cannot sustain 60 fps, **720p 30fps** remains available.
 
 ### Keyboard Shortcuts (Web UI)

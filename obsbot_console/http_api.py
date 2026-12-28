@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import logging
+import math
 from logging.handlers import RotatingFileHandler
 import mimetypes
 import os
@@ -34,7 +35,7 @@ from .config import (
     save_config,
     save_presets,
 )
-from .media import MediaManager
+from .media import MediaManager, record_for
 from .recording import RecordingClock
 from .platform_media import detect_capture_backend, list_capture_devices, open_folder_in_file_manager
 from .uvc import OBSBOTUVCController, UVCError, enumerate_obsbot_usb_devices
@@ -799,6 +800,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._send_json({
                     "ok": True,
                     "boot_id": self.st.boot_id,
+                    "timed_recording": True,
                     "cameras": cams_status,
                     "view_mode": self.st.cfg.view_mode,
                     "device": primary["device"],
@@ -910,6 +912,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             body = self._read_json()
 
             if path == "/api/cameras/config":
+                if any(k in body for k in ("quality", "mjpeg_quality", "video_index", "audio_index")):
+                    if any(c.media.recording_status()["recording"] for c in self.st.ordered_cameras()):
+                        raise ValueError("请先停止录像再修改设备绑定或画质")
                 if body.get("view_mode") in ("split", "pip", "single"):
                     self.st.cfg.view_mode = body["view_mode"]
                 if body.get("cam") or body.get("camera_id"):
@@ -1304,13 +1309,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
             if path == "/api/stream/stop":
                 cam = self._resolve_cam(query, body)
-                cam.worker.stop()
+                if not cam.media.recording_status()["recording"]:
+                    cam.worker.stop()
                 self._send_json({"ok": True, "camera_id": cam.slot.id, "stream": cam.worker.status()})
                 return
 
             if path == "/api/stream/stop-all":
                 for c in self.st.ordered_cameras():
-                    c.worker.stop()
+                    if not c.media.recording_status()["recording"]:
+                        c.worker.stop()
                 self._send_json({
                     "ok": True,
                     "streams": {c.slot.id: c.worker.status() for c in self.st.ordered_cameras()},
@@ -1321,6 +1328,24 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 cam = self._resolve_cam(query, body)
                 item = cam.media.save_snapshot(label=str(body.get("label") or "snap"))
                 self._send_json({"ok": True, "camera_id": cam.slot.id, "capture": item})
+                return
+
+            if path == "/api/record/timed":
+                if self.client_address[0] != "127.0.0.1" or body.get("boot_id") != self.st.boot_id:
+                    raise ValueError("Timed recordings require the current local console")
+                duration = float(body.get("duration", 0))
+                if not math.isfinite(duration) or duration < .5:
+                    raise ValueError("Invalid recording duration")
+                cams = self.st.ordered_cameras() if body.get("all") else [self._resolve_cam(query, body)]
+                for c in cams:
+                    c.xu.ensure_awake()
+                result = record_for(
+                    [c.media for c in cams], duration, bool(body.get("with_audio")),
+                    str(body.get("label") or "cli"), list_capture_devices(self.st.cfg.resolved_ffmpeg()),
+                    lambda: self.st.shutting_down or self._client_disconnected(),
+                )
+                if not self._client_disconnected():
+                    self._send_json(result)
                 return
 
             if path == "/api/record/start":
@@ -1335,7 +1360,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if path == "/api/record/stop":
                 cam = self._resolve_cam(query, body)
                 st = cam.media.stop_recording()
-                self._send_json({"ok": True, "camera_id": cam.slot.id, "recording": st})
+                self._send_json({"ok": not st["last_error"], "error": st["last_error"],
+                                 "camera_id": cam.slot.id, "recording": st})
                 return
 
             if path == "/api/media/open-folder":
@@ -1394,7 +1420,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     t.start()
                 for t in threads:
                     t.join()
-                self._send_json({"ok": True, "recordings": results})
+                failures = [f"{k}: {v['last_error']}" for k, v in results.items() if v["last_error"]]
+                self._send_json({"ok": not failures, "error": " | ".join(failures), "recordings": results})
                 return
 
             self._send_json({"ok": False, "error": f"Not found: {path}"}, 404)

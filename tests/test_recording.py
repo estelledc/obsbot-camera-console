@@ -53,12 +53,12 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(self.encode(feed, 5), bytes(i % 256 for i in range(300)))
         self.assertEqual((feed.received, feed.submitted, feed.queue_drops, feed.repeated, feed.trimmed), (300, 300, 0, 0, 0))
 
-    def test_gap_holds_previous_image_then_recovers(self):
+    def test_gap_selects_nearest_exposure_then_recovers(self):
         self.begin()
         feed = RecordingFeed(self.clock, 60)
         for i, byte in zip([0, 2, 3, 7, 8], b"abcde"):
             self.push(feed, i + .3, bytes([byte]))
-        self.assertEqual(self.encode(feed, 10 / 60), b"aabccccdee")
+        self.assertEqual(self.encode(feed, 10 / 60), b"aabcccddee")
         self.assertEqual(feed.repeated, 5)
         self.assertEqual(feed.queue_drops, 0)
 
@@ -176,17 +176,146 @@ class RecordingTests(unittest.TestCase):
             worker.unsubscribe.assert_called_once()
             self.assertTrue(proc.stdin.closed)
 
-            # FFmpeg opens the microphone after the first video packet. Leave
-            # startup headroom and keep the audio reader running during encode.
+            # The mic is a second finite input, armed before the start instant.
             proc.stdin = io.BytesIO()
             devices["audio"] = [{"index": 0, "name": cfg.audio_device_name}]
-            manager.start_recording(with_audio=True, av_devices=devices)
+            with patch("obsbot_console.media.Microphone") as microphone, patch("obsbot_console.media.os.close"):
+                microphone.return_value.reader = 55
+                microphone.return_value.error = None
+                manager.start_recording(with_audio=True, av_devices=devices)
             cmd = popen.call_args.args[0]
             self.assertIn("zerolatency", cmd)
-            self.assertLessEqual(float(cmd[cmd.index("-shortest_buf_duration") + 1]), .2)
+            self.assertNotIn("-shortest", cmd)
+            self.assertNotIn("avfoundation", cmd)
+            self.assertIn("pipe:55", cmd)
+            self.assertEqual(popen.call_args.kwargs["pass_fds"], (55,))
             self.assertIn("+delay_moov", cmd[cmd.index("-movflags") + 1])
             feed = worker.add_frame_sink.call_args.args[0]
             self.assertGreaterEqual(feed._queue.maxlen, feed.fps * 2)
             start = feed.clock.start
             feed(b"x")
             self.assertIsNone(manager.stop_recording(start + 1 / feed.fps)["last_error"])
+
+    def test_timed_session_uses_planned_cutoff_even_when_stop_thread_is_late(self):
+        self.now.return_value = 100
+        self.clock.begin(.05)
+        feed = RecordingFeed(self.clock, 60)
+        for i in range(5):
+            self.push(feed, i + .1, bytes([i]))
+        self.assertEqual(feed.received, 3)
+        self.assertEqual(self.clock.deadline, 100.05)
+        self.assertEqual(self.encode(feed, .05), bytes(range(3)))
+
+    def test_real_gap_uses_closest_input_on_each_side(self):
+        self.begin()
+        feed = RecordingFeed(self.clock, 60)
+        self.push(feed, .1, b"a")
+        self.push(feed, 5.1, b"b")
+        self.assertEqual(self.encode(feed, .1), b"aaabbb")
+        self.assertEqual(feed.repeated, 4)
+        self.assertEqual(feed.queue_drops, 0)
+
+
+class MicrophoneTests(unittest.TestCase):
+    def setUp(self):
+        from obsbot_console.microphone import AudioTimeline
+        self.timeline = AudioTimeline()
+        self.pipe = io.BytesIO()
+
+    def push(self, start, length, limit=None):
+        self.timeline.append(self.pipe, start / 48000, b"abcd" * length, limit)
+
+    def test_216ms_gap_preserves_next_block_position(self):
+        self.push(0, 768)
+        self.push(768 + 10404, 768)
+        self.assertEqual(self.pipe.getvalue(), b"abcd" * 768 + bytes(4 * 10404) + b"abcd" * 768)
+        self.assertEqual(self.timeline.stats()["largest_gap_ms"], 216.75)
+        self.assertEqual(self.timeline.samples, 11940)
+
+    def test_delayed_start_does_not_move_audio_to_zero(self):
+        self.push(43200, 768)
+        self.assertEqual(self.timeline.first_ms, 900)
+        self.assertEqual(self.pipe.getvalue(), bytes(43200 * 4) + b"abcd" * 768)
+
+    def test_warmup_overlap_and_shared_stop(self):
+        self.push(-900, 768)
+        self.push(-100, 768)
+        self.push(650, 768, 800)
+        self.push(1600, 768, 800)
+        self.assertEqual(self.timeline.trimmed, 118)
+        self.assertEqual(self.timeline.silence, 0)
+        self.assertEqual(self.pipe.getvalue(), b"abcd" * 800)
+        self.assertEqual(self.timeline.first_ms, 0)
+
+    def test_clock_drift_is_corrected_at_sample_precision(self):
+        class Sink:
+            def write(self, block):
+                return len(block)
+        self.pipe = Sink()
+        for i in range(112500):  # 30 minutes of 16 ms blocks on a clock 20 ppm slow
+            self.push(i * 768 * 1.00002, 768, 86400000)
+        self.assertEqual(self.timeline.samples, 86400000)
+        self.assertLess(self.timeline.max_error_ms, .053)
+        self.assertGreater(self.timeline.silence, 1700)
+
+    def test_unbounded_silence_reports_failure(self):
+        with self.assertRaisesRegex(RuntimeError, "stalled"):
+            self.push(96001, 768)
+        self.assertEqual(self.pipe.getvalue(), b"")
+
+
+class TimedRecordingTests(unittest.TestCase):
+    @patch("obsbot_console.cli.http.client.HTTPConnection")
+    @patch("obsbot_console.cli.sys.platform", "darwin")
+    def test_local_console_owns_recording_and_cannot_be_retried(self, connection):
+        import json
+        from types import SimpleNamespace
+        from obsbot_console.cli import _console_recording
+        from obsbot_console.config import ConsoleConfig
+
+        args = SimpleNamespace(all=False, cam="2", duration=1800, no_audio=False, label="timed")
+        client = connection.return_value
+        status = json.dumps({
+            "boot_id": "abc", "timed_recording": True,
+            "cameras": [{"slot": {"id": "cam1"}}, {"slot": {"id": "cam2"}}],
+        })
+        client.getresponse.return_value.read.side_effect = [status, '{"ok":true}', status, OSError("lost")]
+        self.assertTrue(_console_recording(ConsoleConfig(), args)["ok"])
+        method, path, body, _ = client.request.call_args.args
+        self.assertEqual((method, path), ("POST", "/api/record/timed"))
+        self.assertEqual(json.loads(body), {
+            "boot_id": "abc", "cam": "cam2", "duration": 1800,
+            "all": False, "with_audio": True, "label": "timed",
+        })
+        with self.assertRaisesRegex(RuntimeError, "lost"):
+            _console_recording(ConsoleConfig(), args)
+        self.assertEqual(client.request.call_count, 4)
+
+    def test_cancellation_stops_only_our_session(self):
+        from unittest.mock import Mock
+        from obsbot_console.media import record_for
+
+        busy, idle = Mock(camera_id="cam1"), Mock(camera_id="cam2")
+        busy.start_recording.side_effect = RuntimeError("busy")
+        idle.stop_recording.return_value = {"last_error": None}
+        result = record_for([busy, idle], 1800, True, "test", {}, cancelled=lambda: True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["errors"]["cam1"], "busy")
+        self.assertIn("session", result["errors"])
+        busy.stop_recording.assert_not_called()
+        self.assertTrue(idle.start_recording.call_args.kwargs["exclusive"])
+        self.assertIs(idle.stop_recording.call_args.kwargs["owner"], idle.start_recording.call_args.args[3])
+
+    def test_stale_stop_does_not_touch_replacement(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+        from obsbot_console.config import ConsoleConfig
+        from obsbot_console.media import MediaManager
+
+        with TemporaryDirectory() as folder:
+            manager = MediaManager(ConsoleConfig(recordings_dir=folder, captures_dir=folder), Mock())
+            manager._owner = RecordingClock()
+            proc = manager._rec_proc = Mock()
+            self.assertTrue(manager.stop_recording(owner=RecordingClock())["last_error"])
+            self.assertIs(manager._rec_proc, proc)
+            self.assertFalse(proc.mock_calls)

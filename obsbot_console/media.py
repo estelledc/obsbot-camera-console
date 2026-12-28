@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import subprocess
@@ -9,9 +10,10 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import CameraSlotConfig, ConsoleConfig
+from .microphone import Microphone, SAMPLE_RATE
 from .platform_media import (
     build_ffmpeg_input_args,
     detect_capture_backend,
@@ -43,10 +45,12 @@ class MediaManager:
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._rec_proc: subprocess.Popen[bytes] | None = None
+        self._mic: Microphone | None = None
         self._rec_feed: RecordingFeed | None = None
         self._rec_feeder: threading.Thread | None = None
         self._rec_path: Path | None = None
         self._rec_clock = RecordingClock()
+        self._owner: RecordingClock | None = None
         self._rec_with_audio: bool = True
         self._rec_video_idx: int | None = None
         self._rec_audio_idx: int | None = None
@@ -132,13 +136,17 @@ class MediaManager:
         with self._lock:
             active = self._rec_proc is not None and self._rec_proc.poll() is None
             if self._rec_proc is not None and not active:
-                if self._rec_proc.returncode not in (0, 255, -2, -15) and self._rec_stderr_tail:
-                    self._rec_error = " | ".join(self._rec_stderr_tail[-3:])[-400:]
+                self._rec_error = " | ".join(self._rec_stderr_tail[-3:])[-400:] or (
+                    f"FFmpeg ended unexpectedly (status {self._rec_proc.returncode})"
+                )
                 self._close_proc_pipes(self._rec_proc)
                 self._rec_proc = None
                 stale_feed, stale_feeder = self._detach_rec_sink(time.monotonic())
                 if stale_feed and stale_feed.error:
                     self._rec_error = stale_feed.error
+                if self._mic:
+                    self._mic.close()
+                    self._mic = None
             size = self._rec_path.stat().st_size if (self._rec_path and self._rec_path.exists()) else 0
             status = {
                 "camera_id": self.camera_id,
@@ -151,6 +159,7 @@ class MediaManager:
                 "audio_index": self._rec_audio_idx if active else None,
                 "last_error": self._rec_error,
                 "frame_stats": self._rec_feed.stats() if self._rec_feed else None,
+                "audio_stats": self._mic.timeline.stats() if self._mic else None,
             }
         if stale_feeder and stale_feeder.is_alive():
             stale_feeder.join(timeout=1.0)
@@ -171,9 +180,12 @@ class MediaManager:
         label: str = "rec",
         av_devices: dict[str, list[dict[str, Any]]] | None = None,
         clock: RecordingClock | None = None,
+        exclusive: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self._rec_proc is not None and self._rec_proc.poll() is None:
+                if exclusive:
+                    raise RuntimeError("Camera is already recording")
                 return self.recording_status()
             if self._rec_proc is not None:
                 self.recording_status()  # detach a crashed encoder before rearming
@@ -220,6 +232,8 @@ class MediaManager:
             helper = ensure_macos_capture_helper() if (backend == "avfoundation" and vdev.get("unique_id")) else None
             batch = helper and clock is not None
             self._rec_clock = clock if batch else RecordingClock()
+            self._owner = clock
+            mic = None
             rec_feed = None
             rec_feeder = None
 
@@ -229,48 +243,52 @@ class MediaManager:
                     ffmpeg_bin,
                     "-hide_banner",
                     "-loglevel", "warning",
+                    "-nostats", "-progress", "pipe:2",
                     "-f", "mjpeg", "-framerate", str(spec["fps"]), "-probesize", "32",
                     "-i", "pipe:0",
                 ]
                 movflags = "+frag_keyframe+empty_moov+default_base_moof"
-                if adev is not None:
-                    cmd += [
-                        "-thread_queue_size", "1024", "-probesize", "32", "-analyzeduration", "1",
-                        "-f", "avfoundation", "-i", f":{adev['index']}",
-                        "-map", "0:v:0", "-map", "1:a:0", "-af", "apad",
-                        # Long shortest-stream buffering plus encoder lookahead
-                        # can starve the live audio reader until video EOF.
-                        "-shortest", "-shortest_buf_duration", "0.2", "-tune:v", "zerolatency",
-                    ]
-                    # Let MP4 signal AAC priming without stretching the first video frame.
-                    movflags += "+delay_moov"
-                cmd += [
-                    "-fps_mode", "passthrough",
-                    "-c:v", "libx264", "-bf", "0",
-                    "-preset", "veryfast",
-                    "-crf", "20",
-                    "-pix_fmt", "yuv420p",
-                ]
-                if adev is not None:
-                    cmd += ["-c:a", "aac", "-b:a", "128k"]
-                cmd += ["-movflags", movflags, str(out_path)]
                 self._rec_error = None
                 self._rec_stderr_tail = []
                 stream = self.worker.status()
                 cold = not stream["running"] or stream["fps_actual"] < .9 * spec["fps"]
-                # FFmpeg opens its microphone after probing video. Reserve enough
-                # room for that startup pause without blocking the preview.
-                capacity = 2 * spec["fps"] if adev is not None else 45
-                rec_feed = RecordingFeed(self._rec_clock, spec["fps"], capacity, cold=cold)
+                rec_feed = RecordingFeed(self._rec_clock, spec["fps"], 2 * spec["fps"], cold=cold)
                 self.worker.add_frame_sink(rec_feed)
                 try:
                     self.worker.subscribe()
+                    fds = ()
+                    if adev is not None:
+                        mic = Microphone(helper, adev, self._rec_clock, spec["fps"])
+                        fds = (mic.reader,)
+                        # Both inputs end at the shared cutoff. No live -shortest
+                        # queue can hold the other stream hostage on a PTS jump.
+                        cmd += [
+                            "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "2",
+                            "-probesize", "32", "-i", f"pipe:{mic.reader}",
+                            "-map", "0:v:0", "-map", "1:a:0",
+                            "-c:a", "aac", "-b:a", "128k", "-tune:v", "zerolatency",
+                        ]
+                        movflags += "+delay_moov"  # AAC priming via edit list
+                    cmd += [
+                        "-fps_mode", "passthrough", "-c:v", "libx264", "-bf", "0",
+                        "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                        "-movflags", movflags, str(out_path),
+                    ]
+                    deadline = time.monotonic() + 9
                     if not rec_feed.ready.wait(timeout=9):
                         raise RuntimeError(self.worker.status().get("last_error") or "Camera did not deliver a frame")
+                    if mic and (not mic.ready.wait(max(0, deadline - time.monotonic())) or mic.error):
+                        raise RuntimeError(mic.error or "No microphone samples received")
                     proc = subprocess.Popen(
                         cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                        pass_fds=fds,
                     )
+                    if mic:
+                        os.close(mic.reader)
+                        mic.reader = None
                 except Exception:
+                    if mic:
+                        mic.close()
                     self.worker.remove_frame_sink(rec_feed)
                     self.worker.unsubscribe()
                     raise
@@ -314,6 +332,7 @@ class MediaManager:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                 )
+            self._mic = mic
             self._rec_feed = rec_feed
             self._rec_feeder = rec_feeder
             self._rec_proc = proc
@@ -326,13 +345,18 @@ class MediaManager:
 
             # Drain ffmpeg stderr in background so long recordings never block on full pipe
             tail = self._rec_stderr_tail
+            progress = [0, time.monotonic()]
             def _drain_rec_stderr(p: subprocess.Popen[bytes]) -> None:
                 if not p.stderr:
                     return
                 try:
                     for raw_line in p.stderr:
                         line = raw_line.decode("utf-8", errors="replace").strip()
-                        if line:
+                        if line.startswith("out_time_us="):
+                            value = line.partition("=")[2]
+                            if value.isdigit() and int(value) > progress[0]:
+                                progress[:] = [int(value), time.monotonic()]
+                        elif line and "=" not in line.split(" ", 1)[0]:
                             tail.append(line)
                             if len(tail) > 10:
                                 tail.pop(0)
@@ -344,16 +368,48 @@ class MediaManager:
                 name=f"obsbot-rec-stderr-{self.camera_id}",
                 daemon=True,
             ).start()
+            if rec_feed:
+                def monitor() -> None:
+                    while self._rec_proc is proc and proc.poll() is None:
+                        time.sleep(.5)
+                        start = rec_feed.clock.start
+                        if start is None or self._rec_proc is not proc:
+                            continue
+                        error = rec_feed.error or (mic.error if mic else None)
+                        if time.monotonic() - max(start, progress[1]) > 8:
+                            error = error or "FFmpeg output stalled for 8 seconds"
+                        if error:
+                            rec_feed.error = error
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                            self.recording_status()
+                            break
+                threading.Thread(target=monitor, name=f"obsbot-rec-watch-{self.camera_id}", daemon=True).start()
         return self.recording_status()
 
-    def stop_recording(self, stop_at: float | None = None) -> dict[str, Any]:
+    def stop_recording(
+        self, stop_at: float | None = None, *, owner: RecordingClock | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
+            if owner is not None and owner is not self._owner:
+                return {"camera_id": self.camera_id, "last_error": "Recording stopped externally"}
+            self._owner = None
             proc, path = self._rec_proc, self._rec_path
             self._rec_proc = None
-            feed, feeder = self._detach_rec_sink(time.monotonic() if stop_at is None else stop_at)
+            end = time.monotonic() if stop_at is None else stop_at
+            mic, self._mic = self._mic, None
+            if mic:
+                mic.end = end
+            feed, feeder = self._detach_rec_sink(end)
+            error = self._rec_error
         if feeder:
             feeder.join(timeout=2.0)
-        error = None
+        if mic:
+            mic.close()
+            error = error or mic.error
         if proc and proc.poll() is None:
             try:
                 if proc.stdin and feed is None:
@@ -373,14 +429,64 @@ class MediaManager:
             if proc.returncode:
                 error = error or f"FFmpeg exited with status {proc.returncode}"
         if feed and feed.error:
-            error = feed.error
+            error = error or feed.error
         size = path.stat().st_size if (path and path.exists()) else 0
         return {
             "camera_id": self.camera_id,
             "recording": False,
             "frame_stats": feed.stats() if feed else None,
+            "audio_stats": mic.timeline.stats() if mic else None,
             "last_error": error,
             "saved_filename": path.name if path and path.exists() else None,
             "path": str(path) if path and path.exists() else None,
             "size_bytes": size,
         }
+
+
+def record_for(
+    managers: list[MediaManager], duration: float, with_audio: bool, label: str,
+    devices: dict, cancelled: Callable[[], bool] = lambda: False,
+) -> dict[str, Any]:
+    """Run a timed CLI recording in the process that owns the previews."""
+    clock = RecordingClock()
+    errors = {}
+    results = {}
+    started = []
+
+    def start(m: MediaManager) -> None:
+        m.start_recording(with_audio, label, devices, clock, exclusive=True)
+
+    with ThreadPoolExecutor(max_workers=max(1, len(managers))) as pool:
+        jobs = [(m, pool.submit(start, m)) for m in managers]
+        try:
+            for m, job in jobs:
+                try:
+                    job.result()
+                    started.append(m)
+                except Exception as exc:
+                    errors[m.camera_id] = str(exc)
+            clock.begin(duration)
+            while started:
+                remaining = duration - clock.elapsed()
+                if remaining <= 0:
+                    break
+                if cancelled():
+                    errors["session"] = "Recording cancelled"
+                    break
+                if not any(m._owner is clock and m.recording_status()["recording"] for m in started):
+                    break
+                time.sleep(min(.5, remaining))
+        finally:
+            stop_at = time.monotonic()
+            if clock.deadline is not None:
+                stop_at = min(stop_at, clock.deadline)
+            stops = [(m, pool.submit(m.stop_recording, stop_at, owner=clock)) for m in started]
+            for m, job in stops:
+                try:
+                    result = job.result()
+                    results[m.camera_id] = result
+                    if result.get("last_error"):
+                        errors[m.camera_id] = result["last_error"]
+                except Exception as exc:
+                    errors[m.camera_id] = str(exc)
+    return {"ok": bool(results) and not errors, "recordings": results, "errors": errors}

@@ -2,6 +2,70 @@ import AVFoundation
 import CoreImage
 import Foundation
 
+// Separate audio process: the microphone can be armed before a batch starts
+// and stopped without touching the shared preview session.
+final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+    let session = AVCaptureSession()
+
+    func run(index: Int, name: String) throws {
+        let devices = AVCaptureDevice.devices(for: .audio)
+        guard devices.indices.contains(index), devices[index].localizedName == name else {
+            fputs("Microphone binding changed, refresh devices\n", stderr)
+            exit(2)
+        }
+        let input = try AVCaptureDeviceInput(device: devices[index])
+        let output = AVCaptureAudioDataOutput()
+        output.audioSettings = [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000,
+            AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false, AVLinearPCMIsNonInterleaved: false,
+            AVLinearPCMIsBigEndianKey: false
+        ]
+        output.setSampleBufferDelegate(self, queue: DispatchQueue(label: "obsbot.audio"))
+        guard session.canAddInput(input) else { exit(3) }
+        session.addInput(input)
+        guard session.canAddOutput(output) else { exit(3) }
+        session.addOutput(output)
+        session.startRunning()
+        dispatchMain()
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard let buffer = CMSampleBufferGetDataBuffer(sample),
+              let format = CMSampleBufferGetFormatDescription(sample),
+              let desc = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              desc.mSampleRate == 48000, desc.mBytesPerFrame == 4, desc.mChannelsPerFrame == 2
+        else { exit(4) }
+        var pts = CMSampleBufferGetPresentationTimeStamp(sample)
+        let sourceClock: CMClock?
+        if #available(macOS 12.3, *) {
+            sourceClock = session.synchronizationClock
+        } else {
+            sourceClock = session.masterClock
+        }
+        if let clock = sourceClock {
+            pts = CMSyncConvertTime(pts, from: clock, to: CMClockGetHostTimeClock())
+        }
+        let size = CMBlockBufferGetDataLength(buffer)
+        guard size > 0 else { return }
+        var pcm = Data(count: size)
+        let status = pcm.withUnsafeMutableBytes { bytes in
+            CMBlockBufferCopyDataBytes(buffer, atOffset: 0, dataLength: size, destination: bytes.baseAddress!)
+        }
+        guard status == noErr else { exit(5) }
+        let stream = FileHandle.standardOutput
+        stream.write(Data("\(pts.seconds) \(size)\n".utf8))
+        stream.write(pcm)
+    }
+}
+
+if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--microphone",
+   let index = Int(CommandLine.arguments[2]) {
+    let mic = Microphone()
+    try mic.run(index: index, name: CommandLine.arguments[3])
+}
+
 // Usage: macos_capture --unique-id <id> --width <w> --height <h> --fps <fps> --jpeg-quality <0.1..1.0>
 var uniqueID = ""
 var targetW: Int32 = 1280

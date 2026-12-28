@@ -67,6 +67,8 @@ cd obsbot-camera-console
 
 macOS 复用预览流录制时，网页同录和 `rec --all` 共用视频时钟，按各机位设置的帧率输出。冷启动会先等待相机稳定。停止录像返回的 `frame_stats` 会列出队列丢帧、补帧和裁帧数。两台相机仍然独立曝光，详见[双录实测的文件时长差与画面偏差](docs/BENCHMARK_REPORT.md#recording-720p60)。
 
+在 macOS 上先启动本机控制台，再用 `python3 obsbotctl.py rec --all --duration 1800`，可让网页预览和定时录像共用采集进程。先确认两路都已绑定麦克风。录制时两路音视频按同一主机时钟对齐，音频缺口会补静音。可从 `audio_stats` 查看补静音量和时间误差，详见[30 分钟双摄带麦实测](docs/BENCHMARK_REPORT.md#long-recording-720p60)。
+
 升级会保留各机位已保存的画质。已有机位可在控制台的画质菜单中逐台选择 **720p 60fps**。设备或网络带宽有限时，仍可选择 **720p 30fps**。
 
 ### Web 控制台快捷键

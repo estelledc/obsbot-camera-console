@@ -10,7 +10,8 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 - Fixed intermittent 25 fps MP4 output from 60 fps MJPEG on the macOS shared capture path. FFmpeg now uses the selected rate and frame order instead of pipe arrival time.
 - Web and CLI batch recordings now wait for shared capture to warm up, use common start and stop times and drain queued frames. The stop response reports repeated, trimmed and dropped frames. See the [dual-camera results](docs/BENCHMARK_REPORT.md#recording-720p60).
-- Preserved native capture timestamps and bounded FFmpeg buffering for live microphones. Two 10-second dual-microphone retests produced 60 fps video on both cameras with continuous AAC frames and no video queue drops.
+- Fixed a [long recording stall and audio offset on macOS](docs/BENCHMARK_REPORT.md#long-recording-720p60). The native helper now starts microphone capture before the shared origin and aligns stereo PCM at 48 kHz. Small gaps are filled with silence and counted. Both FFmpeg inputs end at a common cutoff. The console reports stalled encoders.
+- macOS timed CLI recordings reuse a running loopback console so reopening previews does not open a second camera session. The recorder uses the closest available frames on either side of a missing interval.
 
 ## [0.2.0] - 2026-12-24
 

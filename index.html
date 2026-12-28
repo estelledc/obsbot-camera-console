@@ -463,7 +463,7 @@ function toast(msg) {
 
 async function api(url, opts = {}) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 10000);
+  const timer = setTimeout(() => ctrl.abort(), url.startsWith("/api/record/") ? 30000 : 10000);
   try {
     const res = await fetch(url, {
       headers: { "Content-Type": "application/json" },
@@ -900,8 +900,11 @@ function updateCameraCardUI(cam) {
 
   const rec = cam.recording;
   const isRec = Boolean(rec && rec.recording);
-  card.querySelector("[data-role='recBadge']").style.display = isRec ? "inline-flex" : "none";
-  if (isRec) card.querySelector("[data-role='recTimer']").textContent = `REC ${rec.duration_sec}s`;
+  const badge = card.querySelector("[data-role='recBadge']");
+  badge.style.display = isRec || rec?.last_error ? "inline-flex" : "none";
+  badge.title = rec?.last_error || "";
+  card.querySelector("[data-role='recTimer']").textContent =
+    rec?.last_error ? "录像异常" : isRec ? `REC ${rec.duration_sec}s` : "";
   const btnRec = card.querySelector("[data-role='btnRec']");
   btnRec.textContent = isRec ? "停录" : "录像";
   btnRec.className = isRec ? "sm danger" : "sm";
